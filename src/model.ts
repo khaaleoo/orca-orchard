@@ -24,6 +24,7 @@ export type Blocker =
   | 'git-error'
   | 'ignored-files'
   | 'process-unknown'
+  | 'submodule-work'
 
 /** What a scan learned about one folder, before the rules run. */
 export type ItemFacts = {
@@ -55,6 +56,13 @@ export type ItemFacts = {
    * git worktree remove would delete without asking; null when Git could not list them.
    */
   preciousIgnored: string[] | null
+  /** Initialized submodules; removing such a worktree needs git worktree remove --force. */
+  submodules?: number
+  /**
+   * Work in submodules that removal would lose (unpushed commits on any branch, stashes, precious
+   * ignored files); null when Git could not tell. Missing in scans saved by older versions.
+   */
+  submoduleWork?: string[] | null
   /** Orca reports an agent working or waiting for permission in this workspace. */
   agentActive: boolean
   strayReason: StrayReason | null
@@ -102,11 +110,14 @@ export function classify(facts: ItemFacts, now: number, rules: Rules = DEFAULT_R
   const { idleDays } = rules
   const blockers: Blocker[] = []
   if (facts.kind === 'orca' || facts.kind === 'external' || facts.kind === 'agent') {
-    if (facts.dirtyFiles === null || facts.unpushed === null || facts.preciousIgnored === null) {
+    if (facts.dirtyFiles === null || facts.unpushed === null || facts.preciousIgnored === null || facts.submoduleWork === null) {
       blockers.push('git-error')
     }
     if (rules.keepIgnored && (facts.preciousIgnored?.length ?? 0) > 0) {
       blockers.push('ignored-files')
+    }
+    if ((facts.submoduleWork?.length ?? 0) > 0) {
+      blockers.push('submodule-work')
     }
     if ((facts.dirtyFiles ?? 0) > 0) {
       blockers.push('dirty')
@@ -153,7 +164,8 @@ export const BLOCKER_LABELS: Record<Blocker, string> = {
   'agent-active': 'agent working',
   'git-error': 'Git state unknown',
   'ignored-files': 'ignored files such as .env',
-  'process-unknown': 'could not check running processes'
+  'process-unknown': 'could not check running processes',
+  'submodule-work': 'unpushed work in a submodule'
 }
 
 export const STRAY_LABELS: Record<StrayReason, string> = {
@@ -172,6 +184,8 @@ export function describeItem(item: Item): string {
           ? `${item.dirtyFiles} uncommitted`
           : blocker === 'unpushed' && item.unpushed
             ? `${item.unpushed} unpushed`
+            : blocker === 'submodule-work' && item.submoduleWork?.length
+              ? item.submoduleWork.slice(0, 2).join('; ') + (item.submoduleWork.length > 2 ? '…' : '')
             : blocker === 'ignored-files' && item.preciousIgnored?.length
               ? `ignored: ${item.preciousIgnored.slice(0, 2).join(', ')}${item.preciousIgnored.length > 2 ? '…' : ''}`
               : BLOCKER_LABELS[blocker]

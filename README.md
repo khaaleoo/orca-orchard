@@ -22,7 +22,7 @@ folder is long gone, and folders nothing registers anymore. Each can carry its o
 `node_modules` and build output, and together they fill a disk.
 
 Orchard lists them all in one sidebar panel with their size, last activity and Git state,
-suggests what is safe to remove, and removes what you pick — without ever forcing anything. It
+suggests what is safe to remove, and removes what you pick — keeping anything that could lose work. It
 also watches the disk and tells you when it passes 80% full, before a build fails for lack of space.
 
 ## Install
@@ -72,8 +72,8 @@ you, so on macOS it includes the other volumes sharing the disk, as Finder does.
 | Kind | What it is | How Orchard removes it |
 | --- | --- | --- |
 | **Orca** | A workspace in Orca's sidebar | Asks Orca to remove it (`orca worktree rm --run-hooks`), exactly like Delete in the sidebar: archive hook, terminals and sidebar state included |
-| **External** | A worktree of any of your repositories that Orca does not manage | `git worktree remove`, never `--force` |
-| **Agent scratch** | A worktree an agent made for itself (`.claude/worktrees/*`, `.codex/worktrees/*`, `.gsd-workspaces/*`) | `git worktree remove`, never `--force` |
+| **External** | A worktree of any of your repositories that Orca does not manage | `git worktree remove`; `--force` only for a worktree with submodules, which Git refuses otherwise, after the checks below |
+| **Agent scratch** | A worktree an agent made for itself (`.claude/worktrees/*`, `.codex/worktrees/*`, `.gsd-workspaces/*`) | Same as External |
 | **Missing folder** | Git still registers it, but the folder is gone | Removes that one registration, never a repo-wide `git worktree prune` |
 | **Stray folder** | A folder in a worktree root that no repository registers | Moved to the **Trash**, so it can be restored |
 
@@ -102,6 +102,9 @@ An item is **kept** — its row cannot even be selected — when any of these ho
   `git worktree remove` would delete without asking (`node_modules`, `dist`, `build`, caches and
   similar never count; turn this off with **Keep worktrees with ignored files**);
 - commits that no remote branch has, unless the base branch already contains them;
+- work inside a submodule that removal would lose: commits on any local branch that no remote
+  has, a stash, or precious ignored files (submodule repositories live inside the worktree's Git
+  folder, so they go with it);
 - a locked worktree;
 - a process whose working directory is inside it (an open shell, a dev server), or the process
   list could not be read at all;

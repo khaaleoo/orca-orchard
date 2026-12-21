@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- Worktrees with initialized submodules can now be cleaned. Git refuses them without `--force`,
+  so they were suggested but then always kept. Orchard now checks every submodule first (commits
+  on any local branch that no remote has, stashes, and precious ignored files). It keeps the
+  worktree if any of these exist. Otherwise it removes it with a single `--force`, which still
+  refuses a locked worktree.
+
 ## 0.1.0
 
 First release.

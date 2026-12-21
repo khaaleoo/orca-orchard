@@ -229,7 +229,7 @@ function ConfirmBox({ chosen }: { chosen: readonly Item[] }) {
   const lines = [
     count('orca') ? `${count('orca')} Orca workspace(s): removed by Orca, as Delete does in the sidebar.` : null,
     count('external') + count('agent')
-      ? `${count('external') + count('agent')} worktree(s): git worktree remove, never forced.`
+      ? `${count('external') + count('agent')} worktree(s): git worktree remove (forced only past submodules, after checking them).`
       : null,
     count('prunable') ? `${count('prunable')} missing folder registration(s): forgotten by Git.` : null,
     count('stray') ? `${count('stray')} stray folder(s): moved to the Trash.` : null

@@ -257,6 +257,8 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
         merged: checkout.merged,
         baseRef: checkout.baseRef,
         preciousIgnored: checkout.preciousIgnored,
+        submodules: checkout.submodules,
+        submoduleWork: checkout.submoduleWork,
         running: countInside(entry.path, cwdList),
         lastActiveAt: newest([base.lastActiveAt, checkout.lastCommitAt, checkout.indexChangedAt, await mtimeMs(entry.path)])
       })

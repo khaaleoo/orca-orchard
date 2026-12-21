@@ -44,51 +44,59 @@ async function defaultTrash(path: string) {
   return { code: -1, stdout: '', stderr: 'Moving to the trash is only supported on macOS and Linux.' }
 }
 
+type Recheck = { reason: string | null; submodules: number }
+
 /** Checks one item again right before removal; returns why it must stay, or null. */
 export async function recheck(item: Item, options: CleanOptions): Promise<string | null> {
+  return (await recheckItem(item, options)).reason
+}
+
+/** The recheck, plus how many initialized submodules the checkout has now. */
+async function recheckItem(item: Item, options: CleanOptions): Promise<Recheck> {
+  const keep = (reason: string | null): Recheck => ({ reason, submodules: 0 })
   if (!isSafeTarget(item.path)) {
-    return 'path is too broad to remove'
+    return keep('path is too broad to remove')
   }
   if (item.kind === 'prunable') {
     if (await exists(item.path)) {
-      return 'its folder exists again'
+      return keep('its folder exists again')
     }
     const entry = item.repo ? (await listWorktrees(item.repo))?.find((candidate) => candidate.path === item.path) : undefined
     if (!entry) {
-      return 'its repository no longer lists it'
+      return keep('its repository no longer lists it')
     }
-    return entry.locked ? BLOCKER_LABELS.locked : null
+    return keep(entry.locked ? BLOCKER_LABELS.locked : null)
   }
   const cwdList = await (options.processes ?? processWorkingDirectories)()
   const running = countInside(item.path, cwdList)
   if (running < 0) {
-    return BLOCKER_LABELS['process-unknown']
+    return keep(BLOCKER_LABELS['process-unknown'])
   }
   if (item.kind === 'stray') {
     if (await isDirectory(join(item.path, '.git'))) {
-      return 'it is a Git repository'
+      return keep('it is a Git repository')
     }
     const gitdir = await gitdirOfLink(item.path)
     if (gitdir) {
       const target = await linkTarget(gitdir)
       if (target.kind === 'repository') {
-        return 'it is a Git repository'
+        return keep('it is a Git repository')
       }
       if (target.kind === 'worktree' && (await listWorktrees(target.repo))?.some((entry) => entry.path === item.path)) {
-        return 'its repository lists it again'
+        return keep('its repository lists it again')
       }
     }
     if (item.strayReason === 'empty' && (await entryCount(item.path)) > 0) {
-      return 'it is no longer empty'
+      return keep('it is no longer empty')
     }
-    return running > 0 ? BLOCKER_LABELS.running : null
+    return keep(running > 0 ? BLOCKER_LABELS.running : null)
   }
   if (!item.repo) {
-    return 'repository unknown'
+    return keep('repository unknown')
   }
   const entry = (await listWorktrees(item.repo))?.find((candidate) => candidate.path === item.path)
   if (!entry) {
-    return 'its repository no longer lists it'
+    return keep('its repository no longer lists it')
   }
   const checkout = await checkoutFacts(item.path, item.repo)
   const agentActive = item.orcaId && options.agentActive ? await options.agentActive(item.orcaId) : item.agentActive
@@ -97,17 +105,26 @@ export async function recheck(item: Item, options: CleanOptions): Promise<string
     Date.now(),
     options.rules ?? DEFAULT_RULES
   )
-  return fresh.blockers.length > 0 ? fresh.blockers.map((blocker) => BLOCKER_LABELS[blocker]).join(', ') : null
+  return {
+    reason: fresh.blockers.length > 0 ? fresh.blockers.map((blocker) => BLOCKER_LABELS[blocker]).join(', ') : null,
+    submodules: checkout.submodules
+  }
 }
+
 
 async function removeOne(item: Item, options: CleanOptions): Promise<CleanOutcome> {
   const kept = (message: string): CleanOutcome => ({ key: item.key, path: item.path, ok: false, message, freedBytes: 0 })
   const done = (message: string): CleanOutcome => ({ key: item.key, path: item.path, ok: true, message, freedBytes: item.sizeBytes ?? 0 })
 
-  const reason = await recheck(item, options)
+  const { reason, submodules } = await recheckItem(item, options)
   if (reason) {
     return kept(`Kept: ${reason}.`)
   }
+  // Git refuses to remove a worktree with initialized submodules unless forced, however clean it
+  // is. The recheck just proved there is nothing to lose (no changes, unpushed commits, stashes or
+  // precious ignored files, in the worktree or its submodules), so one --force is used for those
+  // only. One --force still refuses a locked worktree.
+  const force = submodules > 0
 
   switch (item.kind) {
     case 'orca': {
@@ -118,6 +135,9 @@ async function removeOne(item: Item, options: CleanOptions): Promise<CleanOutcom
       const id = item.orcaId ?? ''
       const selector = id.startsWith('identity:') ? id : id ? `id:${id}` : `path:${item.path}`
       const args = ['worktree', 'rm', '--worktree', selector, '--run-hooks', '--json']
+      if (force) {
+        args.push('--force')
+      }
       if (options.deleteMergedBranches) {
         args.push('--delete-branch')
       }
@@ -127,8 +147,8 @@ async function removeOne(item: Item, options: CleanOptions): Promise<CleanOutcom
     case 'external':
     case 'agent': {
       const repo = item.repo as string
-      // No --force: Git refuses a worktree with changes or a lock, as a last line of defence.
-      const removed = await git(repo, ['worktree', 'remove', item.path], 120_000)
+      // No --force otherwise: Git refuses a worktree with changes or a lock, as a last line of defence.
+      const removed = await git(repo, ['worktree', 'remove', ...(force ? ['--force'] : []), item.path], 120_000)
       if (removed.code !== 0) {
         return kept(`Git kept it: ${firstLine(removed.stderr)}`)
       }
@@ -137,7 +157,7 @@ async function removeOne(item: Item, options: CleanOptions): Promise<CleanOutcom
         const branch = await git(repo, ['branch', '-d', item.branch])
         return done(branch.code === 0 ? `Removed; deleted merged branch ${item.branch}.` : `Removed; kept branch ${item.branch}.`)
       }
-      return done('Removed with git worktree remove.')
+      return done(force ? 'Removed with git worktree remove --force (it has submodules; checked first).' : 'Removed with git worktree remove.')
     }
     case 'prunable': {
       const admin = await adminFolderFor(item)

@@ -139,11 +139,59 @@ export type CheckoutFacts = {
   lastCommitAt: number | null
   indexChangedAt: number | null
   preciousIgnored: string[] | null
+  /** Initialized submodules, nested ones included. */
+  submodules: number
+  /** Work inside submodules that removing the worktree would lose; null when Git could not tell. */
+  submoduleWork: string[] | null
+}
+
+/**
+ * Initialized submodules of a worktree and anything in them that removal would lose. Their
+ * repositories live in the worktree's admin folder, so they go with it: commits on any local branch
+ * that no remote has, stashes, and ignored files that are not build output. Changed or untracked
+ * files already show in the worktree's own status (--ignore-submodules=none).
+ */
+export async function submoduleFacts(path: string): Promise<{ submodules: number; submoduleWork: string[] | null }> {
+  const status = await git(path, ['submodule', 'status', '--recursive'])
+  if (status.code !== 0) {
+    // No .gitmodules: Git answers 0 with no output, so a failure here is a real one.
+    return { submodules: 0, submoduleWork: null }
+  }
+  // Each line: a state character ('-' not initialized), the commit, the path, then (describe).
+  const paths = status.stdout
+    .split('\n')
+    .filter((line) => line.length > 0 && !line.startsWith('-'))
+    .map((line) => line.slice(1).trim().split(' ').slice(1).join(' ').replace(/ \([^)]*\)$/, ''))
+    .filter(Boolean)
+  const work: string[] = []
+  for (const sub of paths) {
+    const dir = join(path, sub)
+    const [unpushed, stash, ignored] = await Promise.all([
+      git(dir, ['rev-list', '--count', 'HEAD', '--branches', '--not', '--remotes']),
+      git(dir, ['stash', 'list']),
+      git(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--no-empty-directory', '-z'])
+    ])
+    if (unpushed.code !== 0 || stash.code !== 0 || ignored.code !== 0) {
+      return { submodules: paths.length, submoduleWork: null }
+    }
+    const count = Number.parseInt(unpushed.stdout.trim(), 10)
+    if (count > 0) {
+      work.push(`${sub}: ${count} unpushed`)
+    }
+    if (stash.stdout.trim()) {
+      work.push(`${sub}: stash`)
+    }
+    const precious = ignored.stdout.split('\0').filter(Boolean).filter((entry) => !isRebuildable(entry))
+    if (precious.length > 0) {
+      work.push(`${sub}: ignored ${precious.slice(0, 2).join(', ')}`)
+    }
+  }
+  return { submodules: paths.length, submoduleWork: work }
 }
 
 /** Git state of one existing worktree folder. */
 export async function checkoutFacts(path: string, repo: string): Promise<CheckoutFacts> {
-  const [status, ignored, unpushed, lastCommit, baseRef, gitdir] = await Promise.all([
+  const [status, ignored, unpushed, lastCommit, baseRef, gitdir, subs] = await Promise.all([
     // Explicit flags: a user's status.showUntrackedFiles=no or submodule settings must not hide
     // files that git worktree remove would then delete.
     git(path, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']),
@@ -151,7 +199,8 @@ export async function checkoutFacts(path: string, repo: string): Promise<Checkou
     git(path, ['rev-list', '--count', 'HEAD', '--not', '--remotes']),
     git(path, ['log', '-1', '--format=%ct']),
     baseRefOf(repo),
-    gitdirOfLink(path)
+    gitdirOfLink(path),
+    submoduleFacts(path)
   ])
   let merged: boolean | null = null
   if (baseRef) {
@@ -173,7 +222,8 @@ export async function checkoutFacts(path: string, repo: string): Promise<Checkou
             .filter(Boolean)
             .filter((entry) => !isRebuildable(entry))
             .slice(0, 50)
-        : null
+        : null,
+    ...subs
   }
 }
 

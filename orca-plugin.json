@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "orchard",
   "name": "Orchard",
-  "version": "0.1.0",
-  "description": "Lists the worktrees of your Orca projects and any repositories you add, the ones Orca made and the ones it never saw (git worktree add, scripts, agent scratch checkouts), plus missing registrations and leftover folders in your worktree folders. Shows size, last activity and whether anything would be lost, then cleans what you pick: never forced, each item checked again first, leftover folders go to the Trash.",
+  "version": "0.1.1",
+  "description": "Lists the worktrees of your Orca projects and any repositories you add, the ones Orca made and the ones it never saw (git worktree add, scripts, agent scratch checkouts), plus missing registrations and leftover folders in your worktree folders. Shows size, last activity and whether anything would be lost, then cleans what you pick: anything that could lose work is kept, each item is checked again first, and leftover folders go to the Trash.",
   "author": {
     "name": "khaaleoo",
     "url": "https://github.com/khaaleoo"

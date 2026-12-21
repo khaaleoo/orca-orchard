@@ -256,3 +256,76 @@ test('a clean report saved by an older version still reads', () => {
   assert.equal(readReport(null), null)
   assert.equal(readReport({ nonsense: true }), null)
 })
+
+/** Adds a submodule to the fixture's repo and a fresh worktree (merged into main) with it initialized. */
+function withSubmodule(fx: Fixture, name: string): string {
+  const lib = join(fx.base, 'sublib')
+  if (!existsSync(lib)) {
+    git(fx.base, 'init', '-q', '-b', 'main', lib)
+    writeFileSync(join(lib, 'x.txt'), 'x\n')
+    git(lib, 'add', '.')
+    git(lib, 'commit', '-q', '-m', 'init')
+    git(fx.repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'vendor/sublib')
+    git(fx.repo, 'commit', '-q', '-m', 'add submodule')
+    git(fx.repo, 'push', '-q', 'origin', 'main')
+  }
+  const path = join(fx.root, 'app', name)
+  git(fx.repo, 'worktree', 'add', '-q', '-b', name, path, 'main')
+  git(path, '-c', 'protocol.file.allow=always', 'submodule', 'update', '-q', '--init')
+  return path
+}
+
+test('a clean worktree with submodules is removed (with one --force, after checking)', async () => {
+  const fx = buildFixture()
+  try {
+    const path = withSubmodule(fx, 'with-sub')
+    const item = (await scanFixture(fx)).items.find((candidate) => candidate.path === path)
+    assert.equal(item?.submodules, 1)
+    assert.deepEqual(item?.blockers, [])
+    assert.ok(item?.suggested)
+    const [outcome] = await clean([item], { deleteMergedBranches: false, trash: noTrash })
+    assert.equal(outcome?.ok, true, outcome?.message)
+    assert.match(outcome?.message ?? '', /--force/)
+    assert.equal(existsSync(path), false)
+  } finally {
+    fx.cleanup()
+  }
+})
+
+test('a submodule commit on another local branch keeps the worktree', async () => {
+  const fx = buildFixture()
+  try {
+    const path = withSubmodule(fx, 'sub-branch')
+    const sub = join(path, 'vendor', 'sublib')
+    // A side branch: HEAD is unchanged, so the worktree itself looks clean.
+    git(sub, 'branch', 'experiment')
+    git(sub, 'checkout', '-q', 'experiment')
+    writeFileSync(join(sub, 'idea.txt'), 'only here\n')
+    git(sub, 'add', '.')
+    git(sub, 'commit', '-q', '-m', 'local idea')
+    git(sub, 'checkout', '-q', '--detach', 'HEAD~1')
+    const item = (await scanFixture(fx)).items.find((candidate) => candidate.path === path)
+    assert.deepEqual(item?.blockers, ['submodule-work'])
+    assert.match(item?.submoduleWork?.[0] ?? '', /vendor\/sublib: 1 unpushed/)
+  } finally {
+    fx.cleanup()
+  }
+})
+
+test('a stash inside a submodule keeps the worktree, also when it appears after the scan', async () => {
+  const fx = buildFixture()
+  try {
+    const path = withSubmodule(fx, 'sub-stash')
+    const item = (await scanFixture(fx)).items.find((candidate) => candidate.path === path)
+    assert.ok(item?.suggested)
+    const sub = join(path, 'vendor', 'sublib')
+    writeFileSync(join(sub, 'x.txt'), 'changed\n')
+    git(sub, 'stash', '-q')
+    const [outcome] = await clean([item], { deleteMergedBranches: false, trash: noTrash })
+    assert.equal(outcome?.ok, false)
+    assert.match(outcome?.message ?? '', /submodule/)
+    assert.equal(existsSync(path), true)
+  } finally {
+    fx.cleanup()
+  }
+})

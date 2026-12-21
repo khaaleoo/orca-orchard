@@ -1,0 +1,126 @@
+{
+  "manifestVersion": 2,
+  "id": "orchard",
+  "name": "Orchard",
+  "version": "0.1.0",
+  "description": "Lists the worktrees of your Orca projects and any repositories you add, the ones Orca made and the ones it never saw (git worktree add, scripts, agent scratch checkouts), plus missing registrations and leftover folders in your worktree folders. Shows size, last activity and whether anything would be lost, then cleans what you pick: never forced, each item checked again first, leftover folders go to the Trash.",
+  "author": {
+    "name": "khaaleoo",
+    "url": "https://github.com/khaaleoo"
+  },
+  "repository": "https://github.com/khaaleoo/orca-orchard",
+  "homepage": "https://github.com/khaaleoo/orca-orchard#readme",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "orchard",
+        "title": "Orchard",
+        "icon": "branch",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "idleDays",
+        "title": "Idle days before suggesting",
+        "description": "A safe worktree untouched this many days is suggested for cleaning. Merged ones are suggested at once.",
+        "type": "integer",
+        "default": 7
+      },
+      {
+        "key": "diskAlertPercent",
+        "title": "Disk alert threshold (%)",
+        "description": "Notify when the disk holding your home folder or a worktree folder is this full. Orchard checks every 5 minutes and after each new workspace, alerts once, again a day later or 5 points fuller, and re-arms once the disk drops below. 0 turns alerts off.",
+        "type": "integer",
+        "default": 80,
+        "minimum": 0,
+        "maximum": 99
+      },
+      {
+        "key": "extraRoots",
+        "title": "Extra folders to search",
+        "description": "One per line, such as ~/worktrees. Orchard always searches Orca's own worktree folders; it never searches your home folder itself.",
+        "type": "string",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "extraRepos",
+        "title": "Extra repositories",
+        "description": "One per line: repositories outside Orca whose worktrees should be listed too.",
+        "type": "string",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "includeOrca",
+        "title": "Include Orca workspaces",
+        "description": "List Orca's own workspaces; Orca removes them itself, as Delete in the sidebar does.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "keepIgnored",
+        "title": "Keep worktrees with ignored files",
+        "description": "Keep a worktree holding Git-ignored files that are not build output, such as .env or local settings: git worktree remove deletes ignored files without asking. node_modules, dist, build and similar folders never count.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "deleteMergedBranches",
+        "title": "Delete merged local branches",
+        "description": "After removing an external worktree whose branch is merged, delete the branch with git branch -d (Git refuses an unmerged one).",
+        "type": "boolean",
+        "default": false
+      }
+    ],
+    "commands": [
+      {
+        "id": "orchard.showSidebar",
+        "title": "Orchard: Show the right sidebar",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "disk",
+        "text": "Disk",
+        "icon": "gauge",
+        "tooltip": "Disk use, watched by Orchard",
+        "command": "orchard.showSidebar"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.created"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ],
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Orchard: find and clean every Git worktree, the ones Orca made and the rest"
+  }
+}

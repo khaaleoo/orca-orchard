@@ -1,0 +1,20 @@
+{
+  "name": "orca-orchard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p . --noEmit",
+    "test": "orca plugin test .",
+    "check": "orca plugin check ."
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  },
+  "description": "Orca plugin: find and clean every Git worktree on your machine.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/khaaleoo/orca-orchard.git"
+  }
+}

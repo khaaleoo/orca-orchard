@@ -1,9 +1,9 @@
 // Removes what the person picked, one item at a time, after checking each one again. Worker only.
 import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { countInside, entryCount, exists, git, isDirectory, processWorkingDirectories, readText, realPath, run, type RunResult } from './exec'
+import { countInside, entryCount, exists, git, isDirectory, mtimeMs, processWorkingDirectories, readText, realPath, run, type RunResult } from './exec'
 import { checkoutFacts, gitdirOfLink, linkTarget, listWorktrees } from './git-facts'
-import { BLOCKER_LABELS, classify, DEFAULT_RULES, type CleanOutcome, type Item, type Rules } from './model'
+import { BLOCKER_LABELS, classify, DEFAULT_RULES, isQuiet, type CleanOutcome, type Item, type Rules } from './model'
 import { isSafeTarget } from './scan'
 
 export type CleanOptions = {
@@ -17,6 +17,10 @@ export type CleanOptions = {
   agentActive?: (orcaId: string) => Promise<boolean>
   /** Working directories of running processes, or null when unknown; replaced in tests. */
   processes?: () => Promise<string[] | null>
+  /** For the one-press clean: also keep whatever was touched within the idle days, merged or not. */
+  onlyQuiet?: boolean
+  /** When Orca last saw activity in a workspace, asked again; null when it does not say. */
+  orcaActivityAt?: (orcaId: string) => Promise<number | null>
   onProgress?: (message: string, done: number, total: number) => void
 }
 
@@ -43,6 +47,8 @@ async function defaultTrash(path: string) {
   }
   return { code: -1, stdout: '', stderr: 'Moving to the trash is only supported on macOS and Linux.' }
 }
+
+const TOUCHED = 'it was used recently'
 
 type Recheck = { reason: string | null; submodules: number }
 
@@ -89,6 +95,9 @@ async function recheckItem(item: Item, options: CleanOptions): Promise<Recheck> 
     if (item.strayReason === 'empty' && (await entryCount(item.path)) > 0) {
       return keep('it is no longer empty')
     }
+    if (options.onlyQuiet && !isQuiet(await mtimeMs(item.path), Date.now(), (options.rules ?? DEFAULT_RULES).idleDays)) {
+      return keep(TOUCHED)
+    }
     return keep(running > 0 ? BLOCKER_LABELS.running : null)
   }
   if (!item.repo) {
@@ -105,6 +114,19 @@ async function recheckItem(item: Item, options: CleanOptions): Promise<Recheck> 
     Date.now(),
     options.rules ?? DEFAULT_RULES
   )
+  if (options.onlyQuiet && fresh.blockers.length === 0) {
+    const times = [
+      item.lastActiveAt,
+      checkout.lastCommitAt,
+      checkout.indexChangedAt,
+      await mtimeMs(item.path),
+      item.orcaId && options.orcaActivityAt ? await options.orcaActivityAt(item.orcaId) : null
+    ].filter((time): time is number => time !== null)
+    const newest = times.length > 0 ? Math.max(...times) : null
+    if (!isQuiet(newest, Date.now(), (options.rules ?? DEFAULT_RULES).idleDays)) {
+      return keep(TOUCHED)
+    }
+  }
   return {
     reason: fresh.blockers.length > 0 ? fresh.blockers.map((blocker) => BLOCKER_LABELS[blocker]).join(', ') : null,
     submodules: checkout.submodules

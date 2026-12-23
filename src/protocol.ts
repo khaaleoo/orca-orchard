@@ -1,7 +1,10 @@
 // The panel ↔ worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-import type { CleanOutcome, DiskReading, ScanResult } from './model'
+import type { CleanOutcome, DiskReading, DockerCleanReport, DockerTarget, DockerUsage, ScanResult, SweepReport } from './model'
 
 export type BusyTask = 'scan' | 'clean' | null
+
+/** Docker work runs beside scans and cleans, so it has its own state. */
+export type DockerTask = 'read' | 'clean' | null
 
 export type CleanReport = {
   at: number
@@ -20,6 +23,13 @@ export type OrchardState = {
   disk: DiskReading | null
   /** The alert threshold in percent; 0 when alerts are off. */
   diskAlertPercent: number
+  /** Docker's disk use at the last look, or null before the first one. */
+  docker: DockerUsage | null
+  dockerBusy: DockerTask
+  lastDockerClean: DockerCleanReport | null
+  /** The idle days setting, which "Clean safe items" goes by. */
+  idleDays: number
+  lastSweep: SweepReport | null
 }
 
 declare module 'orca' {
@@ -31,6 +41,15 @@ declare module 'orca' {
     'orchard.scan': { input: Record<string, never>; output: { started: boolean } }
     /** Starts cleaning the items with these keys from the last scan, each checked again first. */
     'orchard.clean': { input: { keys: string[] }; output: { started: boolean; count: number } }
+    /**
+     * "Clean safe items": the picked keys that pass the stricter one-press rules, plus the build
+     * cache when asked. Never images or volumes.
+     */
+    'orchard.sweep': { input: { keys: string[]; cache: boolean }; output: { started: boolean } }
+    /** Reads Docker's disk use again in the background. */
+    'orchard.docker': { input: Record<string, never>; output: { started: boolean } }
+    /** Prunes build cache and/or unused images in the background; volumes cannot be asked for. */
+    'orchard.dockerClean': { input: { targets: DockerTarget[] }; output: { started: boolean } }
   }
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginPanelEvents {
@@ -39,6 +58,8 @@ declare module 'orca' {
     'orchard.scanned': { scannedAt: number; count: number }
     /** A clean finished; ask orchard.state for the report. */
     'orchard.cleaned': { at: number; removed: number; total: number }
+    /** Docker's numbers changed or a Docker clean finished; ask orchard.state. */
+    'orchard.dockerChanged': { at: number }
     'orchard.failed': { task: 'scan' | 'clean'; message: string }
   }
 }

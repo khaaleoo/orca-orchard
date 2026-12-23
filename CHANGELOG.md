@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0
+
+- New Docker tab: shows build cache, images no container uses, and volumes, and cleans the first two
+  with Docker's own prune commands. Images built or pulled in the last 24 hours stay. Volumes are
+  only shown, never deleted. A Docker context on another machine is left alone, and Orchard never
+  starts Docker.
+- **Clean safe items**: one button for both tabs. It takes worktree items nobody touched for the idle
+  days (merged or not) and Docker's build cache, after one confirmation. It never takes images,
+  volumes, a worktree with ignored files such as `.env`, or a missing folder that may sit on an
+  unplugged disk, and it checks again right before removing that nothing was used since the scan.
+- The disk alert also says how much Docker can give back.
+- New layout: the disk and how much can be cleaned come first, each tab shows its own share (the panel
+  opens on the larger one), and the filter shows the count and size of each kind instead of a row of badges.
+
 ## 0.1.1
 
 - Worktrees with initialized submodules can now be cleaned. Git refuses them without `--force`,

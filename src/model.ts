@@ -292,3 +292,70 @@ export function diskTone(percent: number, threshold: number): 'neutral' | 'warni
   }
   return threshold > 0 && percent >= threshold ? 'warning' : 'neutral'
 }
+
+/** What Orchard can free in Docker. Volumes are deliberately not a target. */
+export type DockerTarget = 'cache' | 'images'
+
+export type DockerEntry = { name: string; sizeBytes: number; createdAt: number | null; inUse: boolean }
+
+/**
+ * - `ready`: a local Docker answered.
+ * - `missing`: no docker CLI on this machine.
+ * - `stopped`: Docker is installed but its daemon does not answer.
+ * - `remote`: the current context points at another machine, which Orchard leaves alone.
+ * - `error`: Docker answered something Orchard could not read.
+ */
+export type DockerUsage = {
+  status: 'ready' | 'missing' | 'stopped' | 'remote' | 'error'
+  checkedAt: number
+  /** The Docker context that was read; cleaning refuses when it has changed since. */
+  context: string | null
+  message: string | null
+  cache: { count: number; totalBytes: number; freeBytes: number }
+  /** `free*` covers images no container uses, apart from ones built, pulled or tagged in the last day (`recent`). */
+  images: { count: number; freeCount: number; freeBytes: number; recent: number; free: DockerEntry[] }
+  volumes: { count: number; totalBytes: number; unusedCount: number; unusedBytes: number; largest: DockerEntry[] }
+}
+
+export type DockerCleanReport = { at: number; ok: boolean; freedBytes: number; lines: string[] }
+
+/** Unused images younger than this stay: a build may be about to start a container from one. */
+export const IMAGE_MIN_AGE_HOURS = 24
+
+export function dockerFreeBytes(usage: DockerUsage | null): number {
+  return usage?.status === 'ready' ? usage.cache.freeBytes + usage.images.freeBytes : 0
+}
+
+/** Where removable and network volumes mount; a folder missing there may only be unplugged. */
+const DETACHABLE = /^\/(Volumes|media|mnt|run\/media)\//
+
+/**
+ * Whether the one-press "Clean safe items" may take an item. Stricter than `suggested`, because
+ * nobody looks at each row: a worktree just made from main has no commits of its own and so counts
+ * as merged, and a missing folder may sit on an unplugged disk.
+ */
+export function sweepable(item: Item, now: number, idleDays: number): boolean {
+  if (!item.suggested || item.blockers.length > 0 || item.preciousIgnored?.length !== 0) {
+    return false
+  }
+  if (item.kind === 'prunable') {
+    // Without a branch, the registration may be all that still points at its commits.
+    return item.branch !== null && !DETACHABLE.test(item.path)
+  }
+  return isQuiet(item.lastActiveAt, now, idleDays)
+}
+
+/** Untouched for the idle days, and never less than one day; an unknown time is not quiet. */
+export function isQuiet(lastActiveAt: number | null, now: number, idleDays: number): boolean {
+  return lastActiveAt !== null && now - lastActiveAt >= Math.max(idleDays, 1) * DAY_MS
+}
+
+/** What one press of "Clean safe items" did, across worktrees and Docker. */
+export type SweepReport = {
+  at: number
+  removed: number
+  total: number
+  freedBytes: number
+  /** Whether the build cache was cleaned; null when it was not part of it. */
+  cacheOk: boolean | null
+}

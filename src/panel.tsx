@@ -1,12 +1,14 @@
 // Orchard's sidebar panel. No build step: Orca strips the types and compiles the JSX when it loads.
 import {
   atom,
-  Badge,
+  Box,
   Button,
   Callout,
   Card,
+  Checkbox,
   Collapsible,
   derived,
+  EmptyState,
   Heading,
   IconButton,
   plugin,
@@ -16,21 +18,31 @@ import {
   Select,
   set,
   Stack,
+  Tab,
   Table,
+  Tabs,
   Text,
   type PanelContext
 } from 'orca'
 import {
   describeItem,
+  diskTone,
+  dockerFreeBytes,
   formatBytes,
+  IMAGE_MIN_AGE_HOURS,
   KIND_LABELS,
+  sweepable,
   totalBytes,
+  type DiskReading,
+  type DockerCleanReport,
+  type DockerTarget,
+  type DockerUsage,
   type Item,
   type ItemKind,
-  type ScanResult
+  type ScanResult,
+  type SweepReport
 } from './model'
-import type { CleanReport, OrchardState } from './protocol'
-import { diskTone, type DiskReading } from './model'
+import type { CleanReport, DockerTask, OrchardState } from './protocol'
 
 type Filter = 'suggested' | 'all' | ItemKind | 'blocked'
 type ProgressState = { task: 'scan' | 'clean'; message: string; done: number; total: number }
@@ -46,6 +58,17 @@ const lastClean = atom<CleanReport | null>(null)
 const notice = atom<string | null>(null)
 const disk = atom<DiskReading | null>(null)
 const diskThreshold = atom(80)
+const docker = atom<DockerUsage | null>(null)
+const dockerBusy = atom<DockerTask>(null)
+const lastDockerClean = atom<DockerCleanReport | null>(null)
+// Build cache is always rebuilt by the next build, so it starts ticked; images are the person's call.
+const dockerTargets = atom<readonly DockerTarget[]>(['cache'])
+const confirmingDocker = atom(false)
+const idleDays = atom(7)
+const confirmingSweep = atom(false)
+const lastSweep = atom<SweepReport | null>(null)
+// Null until the first state arrives, which opens the tab with the most to clean.
+const tab = atom<'worktrees' | 'docker' | null>(null)
 const filter = atom<Filter>('filter', 'suggested', { persist: 'plugin' })
 
 const FILTERS: { value: Filter; label: string }[] = [
@@ -60,18 +83,28 @@ const FILTERS: { value: Filter; label: string }[] = [
 ]
 
 const items = derived(() => read(scanResult)?.items ?? [])
-const visible = derived(() => {
-  const which = read(filter)
-  return read(items).filter((item) =>
-    which === 'all'
-      ? true
-      : which === 'suggested'
-        ? item.suggested
-        : which === 'blocked'
-          ? item.blockers.length > 0
-          : item.kind === which
-  )
+const matches = (item: Item, which: Filter): boolean =>
+  which === 'all' ? true : which === 'suggested' ? item.suggested : which === 'blocked' ? item.blockers.length > 0 : item.kind === which
+const visible = derived(() => read(items).filter((item) => matches(item, read(filter))))
+const suggestedBytes = derived(() => totalBytes(read(items).filter((item) => item.suggested)))
+/** What "Clean safe items" would take: long-untouched worktree items, and Docker's build cache. */
+const sweep = derived(() => {
+  const now = Date.now()
+  const found = read(items).filter((item) => sweepable(item, now, read(idleDays)))
+  const usage = read(docker)
+  const cacheBytes = usage?.status === 'ready' ? usage.cache.freeBytes : 0
+  return { items: found, cacheBytes, bytes: totalBytes(found) + cacheBytes }
 })
+/** Each filter with its count and size; kinds that found nothing are left out. */
+const filterOptions = derived(() =>
+  FILTERS.flatMap(({ value, label }) => {
+    const found = read(items).filter((item) => matches(item, value))
+    if (found.length === 0 && value !== 'suggested' && value !== 'all' && value !== read(filter)) {
+      return []
+    }
+    return [{ value, label: read(scanResult) ? `${label} · ${found.length} · ${formatBytes(totalBytes(found))}` : label }]
+  })
+)
 const selectedItems = derived(() => {
   const keys = new Set(read(selected))
   return read(items).filter((item) => keys.has(item.key) && item.blockers.length === 0)
@@ -83,6 +116,16 @@ function applyState(state: OrchardState): void {
   set(lastClean, state.lastClean)
   set(disk, state.disk ?? null)
   set(diskThreshold, state.diskAlertPercent ?? 80)
+  set(docker, state.docker ?? null)
+  set(dockerBusy, state.dockerBusy ?? null)
+  set(lastDockerClean, state.lastDockerClean ?? null)
+  set(idleDays, state.idleDays ?? 7)
+  set(lastSweep, state.lastSweep ?? null)
+  // Only once per opening, so the panel never switches tabs under the person's hands.
+  if (read(tab) === null) {
+    const suggested = totalBytes((state.last?.items ?? []).filter((item) => item.suggested))
+    set(tab, dockerFreeBytes(state.docker ?? null) > suggested ? 'docker' : 'worktrees')
+  }
   if (!state.busy) {
     set(progress, null)
   }
@@ -101,9 +144,32 @@ function applyState(state: OrchardState): void {
 async function refreshState(): Promise<void> {
   const state = await plugin.request('orchard.state', {})
   applyState(state)
+  if (!state.dockerBusy && (!state.docker || Date.now() - state.docker.checkedAt > 60 * 1000)) {
+    // Docker is extra: whatever happens to it must not hold up the worktree scan.
+    void readDockerAgain().catch(() => undefined)
+  }
   const stale = !state.last || Date.now() - state.last.scannedAt > 10 * 60 * 1000
   if (stale && !state.busy) {
     await startScan()
+  }
+}
+
+async function readDockerAgain(): Promise<void> {
+  const { started } = await plugin.request('orchard.docker', {})
+  if (started) {
+    set(dockerBusy, 'read')
+  }
+}
+
+async function refreshAll(): Promise<void> {
+  await Promise.all([read(busy) ? undefined : startScan(), read(dockerBusy) ? undefined : readDockerAgain()])
+}
+
+async function cleanDockerNow(targets: DockerTarget[]): Promise<void> {
+  set(confirmingDocker, false)
+  const { started } = await plugin.request('orchard.dockerClean', { targets })
+  if (started) {
+    set(dockerBusy, 'clean')
   }
 }
 
@@ -124,16 +190,36 @@ function selectSuggested(): void {
   )
 }
 
-async function cleanSelected(): Promise<void> {
-  // A request input can be at most 64 KiB; a larger selection is cleaned in turns.
-  const all = read(selectedItems).map((item) => item.key)
+/** As many keys as one request may carry (its input can be at most 64 KiB), saying so when some must wait. */
+function fitKeys(all: readonly string[]): string[] {
   const keys = [...all]
   const encoder = new TextEncoder()
   while (keys.length > 0 && encoder.encode(JSON.stringify({ keys })).length > 60 * 1024) {
     keys.pop()
   }
-  set(confirming, false)
   set(notice, keys.length < all.length ? `Cleaning the first ${keys.length} of ${all.length}; clean again for the rest.` : null)
+  return keys
+}
+
+async function sweepNow(chosen: readonly Item[], cache: boolean): Promise<void> {
+  set(confirmingSweep, false)
+  const { started } = await plugin.request('orchard.sweep', { keys: fitKeys(chosen.map((item) => item.key)), cache })
+  if (!started) {
+    set(notice, 'Nothing was cleaned: Orchard is busy or the list changed. Scan again, then retry.')
+    return
+  }
+  set(selected, [])
+  if (chosen.length > 0) {
+    set(busy, 'clean')
+  }
+  if (cache) {
+    set(dockerBusy, 'clean')
+  }
+}
+
+async function cleanSelected(): Promise<void> {
+  const keys = fitKeys(read(selectedItems).map((item) => item.key))
+  set(confirming, false)
   if (keys.length === 0) {
     return
   }
@@ -148,7 +234,7 @@ export function setup(ctx: PanelContext): void {
   // Posts are best effort (Orca drops them past its rate limit), so while the worker is busy the
   // panel also asks for its state every few seconds; a lost "done" notice never leaves it stuck.
   const poll = setInterval(() => {
-    if (read(busy) !== null) {
+    if (read(busy) !== null || read(dockerBusy) !== null) {
       void plugin
         .request('orchard.state', {})
         .then(applyState)
@@ -165,6 +251,7 @@ export function setup(ctx: PanelContext): void {
     // than a post.
     plugin.on('orchard.scanned', async () => applyState(await plugin.request('orchard.state', {}))),
     plugin.on('orchard.cleaned', async () => applyState(await plugin.request('orchard.state', {}))),
+    plugin.on('orchard.dockerChanged', async () => applyState(await plugin.request('orchard.state', {}))),
     plugin.on('orchard.failed', ({ message }) => {
       set(failure, message)
       set(busy, null)
@@ -172,30 +259,6 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void refreshState().catch((error) => set(failure, String(error)))
-}
-
-function kindTone(kind: ItemKind): 'neutral' | 'accent' | 'warning' {
-  return kind === 'orca' ? 'accent' : kind === 'stray' || kind === 'prunable' ? 'warning' : 'neutral'
-}
-
-function Summary({ result }: { result: ScanResult }) {
-  const all = result.items
-  const safe = all.filter((item) => item.blockers.length === 0)
-  const suggested = all.filter((item) => item.suggested)
-  return (
-    <Row gap="xs" wrap>
-      <Badge tone="neutral">
-        {all.length} found · {formatBytes(totalBytes(all))}
-      </Badge>
-      <Badge tone="success">
-        {suggested.length} suggested · {formatBytes(totalBytes(suggested))}
-      </Badge>
-      <Badge tone="accent">
-        {safe.length} safe · {formatBytes(totalBytes(safe))}
-      </Badge>
-      {all.length - safe.length > 0 ? <Badge tone="warning">{all.length - safe.length} kept</Badge> : null}
-    </Row>
-  )
 }
 
 function Details({ item }: { item: Item }) {
@@ -258,13 +321,232 @@ function ConfirmBox({ chosen }: { chosen: readonly Item[] }) {
   )
 }
 
-function DiskLine({ volume, threshold }: { volume: DiskReading; threshold: number }) {
+/** The answer first: how full the disk is, and how much of it Orchard can give back. */
+function DiskOverview({ volume, threshold, freeable }: { volume: DiskReading; threshold: number; freeable: number }) {
   const tone = diskTone(volume.percent, threshold)
   return (
-    <Text size="xs" tone={tone === 'neutral' ? undefined : tone} muted={tone === 'neutral'}>
-      Disk {volume.percent}% full · {formatBytes(volume.freeBytes)} free of {formatBytes(volume.totalBytes)}
-      {threshold > 0 ? ` · alert at ${threshold}%` : ''}
-    </Text>
+    <Box border={tone === 'neutral' ? true : tone} radius="md" padding="sm" gap="xs">
+      <Row justify="between">
+        <Text size="sm" weight="semibold" tone={tone === 'neutral' ? undefined : tone}>
+          Disk {volume.percent}% full
+        </Text>
+        <Text size="xs" muted>
+          {formatBytes(volume.freeBytes)} free of {formatBytes(volume.totalBytes)}
+        </Text>
+      </Row>
+      <Progress label="Disk use" labelHidden value={volume.percent} />
+      <Row justify="between">
+        <Text size="xs" tone={freeable > 0 ? 'success' : undefined} muted={freeable === 0}>
+          {freeable > 0 ? `About ${formatBytes(freeable)} can be cleaned` : 'Nothing to clean right now'}
+        </Text>
+        <Text size="xs" muted>
+          {threshold > 0 ? `Alert at ${threshold}%` : 'Alerts off'}
+        </Text>
+      </Row>
+    </Box>
+  )
+}
+
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
+
+/** One press for both tabs, limited to what is certain not to matter to ongoing work. */
+function SafeClean() {
+  const { items: found, cacheBytes, bytes } = read(sweep)
+  const report = read(lastSweep)
+  const working = read(busy) !== null || read(dockerBusy) !== null
+  const info = read(notice)
+  const days = Math.max(read(idleDays), 1)
+  const available = found.length > 0 || cacheBytes > 0
+  return (
+    <Stack gap="xs">
+      {available && read(confirmingSweep) ? (
+        <Callout tone="accent" title={`Clean about ${formatBytes(bytes)} of safe items?`}>
+          <Stack gap="sm">
+            {found.length > 0 ? (
+              <Text size="sm">
+                {`${plural(found.length, 'worktree item')} untouched for ${plural(days, 'day')}, ${formatBytes(totalBytes(found))}: ${found
+                  .slice(0, 5)
+                  .map((item) => item.name)
+                  .join(', ')}${found.length > 5 ? ` and ${found.length - 5} more` : ''}`}
+              </Text>
+            ) : null}
+            {cacheBytes > 0 ? <Text size="sm">Docker build cache, {formatBytes(cacheBytes)}: the next builds take longer.</Text> : null}
+            <Text size="xs" muted>
+              Each item is checked again first. Docker images, volumes, and anything changed, unpushed, recent or in use stay.
+            </Text>
+            <Row gap="xs">
+              <Button icon="check" disabled={working} onPress={() => void sweepNow(found, cacheBytes > 0)}>
+                Clean safe items now
+              </Button>
+              <Button variant="ghost" onPress={() => set(confirmingSweep, false)}>
+                Cancel
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : available ? (
+        <Button
+          icon="zap"
+          disabled={working}
+          tooltip="Worktrees nobody touched lately and Docker build cache. Images and volumes stay."
+          onPress={() => {
+            set(confirming, false)
+            set(confirmingDocker, false)
+            set(confirmingSweep, true)
+          }}
+        >
+          Clean safe items · {formatBytes(bytes)}
+        </Button>
+      ) : null}
+      {info ? (
+        <Text size="xs" tone="warning">
+          {info}
+        </Text>
+      ) : null}
+      {report && !working && Date.now() - report.at < 60 * 60 * 1000 ? (
+        <Text size="xs" tone={report.removed === report.total && report.cacheOk !== false ? 'success' : 'warning'}>
+          Safe clean freed about {formatBytes(report.freedBytes)}
+          {report.total > 0 ? ` · ${report.removed} of ${plural(report.total, 'worktree item')}` : ''}
+          {report.removed < report.total ? ' (see Last clean for why the rest stayed)' : ''}
+          {report.cacheOk === null ? '' : report.cacheOk ? ' · build cache' : ' · build cache was not cleaned, see the Docker tab'}
+        </Text>
+      ) : null}
+    </Stack>
+  )
+}
+
+const DOCKER_EMPTY: Record<Exclude<DockerUsage['status'], 'ready' | 'missing'>, { title: string; description: string }> = {
+  stopped: { title: 'Docker is not running', description: 'Start Docker, then check again. Orchard never starts it for you.' },
+  remote: { title: 'Docker runs on another machine', description: 'Orchard only cleans this machine, so it leaves this Docker context alone.' },
+  error: { title: 'Could not read Docker', description: 'Docker gave an answer Orchard does not understand.' }
+}
+
+function DockerTab({ usage, task, report }: { usage: DockerUsage; task: DockerTask; report: DockerCleanReport | null }) {
+  if (usage.status !== 'ready') {
+    const text = DOCKER_EMPTY[usage.status === 'missing' ? 'error' : usage.status]
+    return (
+      <EmptyState icon="layers" title={text.title} description={text.description}>
+        {usage.status === 'error' && usage.message ? <Text size="xs" muted>{usage.message}</Text> : null}
+        <Button variant="outline" size="sm" icon="refresh" disabled={task !== null} onPress={() => void readDockerAgain()}>
+          Check again
+        </Button>
+      </EmptyState>
+    )
+  }
+  const { cache, images, volumes } = usage
+  const free: Record<DockerTarget, number> = { cache: cache.freeBytes, images: images.freeBytes }
+  const targets = read(dockerTargets).filter((target) => free[target] > 0)
+  const bytes = targets.reduce((sum, target) => sum + free[target], 0)
+  const toggle = (target: DockerTarget) => (on: boolean) => {
+    set(confirmingDocker, false)
+    set(dockerTargets, on ? [...read(dockerTargets).filter((one) => one !== target), target] : read(dockerTargets).filter((one) => one !== target))
+  }
+  return (
+    <Stack gap="md">
+      <Stack gap="sm">
+        <Checkbox
+          label={`Build cache · ${formatBytes(cache.freeBytes)}`}
+          description="Safe: the next build makes it again, only slower."
+          checked={targets.includes('cache')}
+          disabled={task !== null || cache.freeBytes === 0}
+          onChange={toggle('cache')}
+        />
+        <Checkbox
+          label={`Unused images · ${formatBytes(images.freeBytes)}`}
+          description={`${images.freeCount} of ${images.count} images have no container. You pull or build them again when needed.`}
+          checked={targets.includes('images')}
+          disabled={task !== null || images.freeBytes === 0}
+          onChange={toggle('images')}
+        />
+        {images.free.length > 0 ? (
+          <Collapsible title={`See ${plural(images.freeCount, 'unused image')}`}>
+            <Table
+              label="Unused images"
+              columns={[
+                { key: 'name', label: 'Image', minWidth: 'sm' },
+                { key: 'built', label: 'Built', hideBelow: 'sm' },
+                { key: 'size', label: 'Size', align: 'end' }
+              ]}
+              rows={images.free.map((image, index) => ({
+                key: `${index}:${image.name}`,
+                cells: {
+                  name: image.name,
+                  built: image.createdAt ? { type: 'relative', at: image.createdAt, format: 'short' } : null,
+                  size: formatBytes(image.sizeBytes)
+                }
+              }))}
+              maxHeight="md"
+            />
+          </Collapsible>
+        ) : null}
+        {images.recent > 0 ? (
+          <Text size="xs" muted>
+            {plural(images.recent, 'unused image')} built or pulled in the last {IMAGE_MIN_AGE_HOURS} hours will stay.
+          </Text>
+        ) : null}
+      </Stack>
+
+      {read(confirmingDocker) && targets.length > 0 ? (
+        <Callout tone="danger" title={`Clean about ${formatBytes(bytes)} from Docker?`}>
+          <Stack gap="sm">
+            {targets.includes('images') ? (
+              <Text size="sm">
+                {plural(images.freeCount, 'image')} will be deleted, not moved to the Trash. One you built here and never pushed must be built again.
+              </Text>
+            ) : null}
+            {targets.includes('cache') ? <Text size="sm">Build cache: the next builds take longer.</Text> : null}
+            <Text size="xs" muted>
+              Docker keeps whatever a container or a running build uses. Volumes are not touched.
+            </Text>
+            <Row gap="xs">
+              <Button tone="danger" icon="delete" onPress={() => void cleanDockerNow(targets)}>
+                Clean Docker now
+              </Button>
+              <Button variant="ghost" onPress={() => set(confirmingDocker, false)}>
+                Cancel
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : (
+        <Row>
+          <Button tone="danger" icon="delete" disabled={targets.length === 0 || task !== null} onPress={() => set(confirmingDocker, true)}>
+            {task === 'clean' ? 'Cleaning Docker…' : targets.length > 0 ? `Clean Docker · ${formatBytes(bytes)}` : 'Clean Docker'}
+          </Button>
+        </Row>
+      )}
+      {report ? (
+        <Text size="xs" tone={report.ok ? 'success' : 'warning'}>
+          Last Docker clean, {new Date(report.at).toLocaleString()}: about {formatBytes(report.freedBytes)} freed. {report.lines.join('; ')}
+        </Text>
+      ) : null}
+
+      {volumes.count > 0 ? (
+        <Collapsible
+          title={`Volumes · ${formatBytes(volumes.totalBytes)} · view only`}
+          description={`${volumes.unusedCount} of ${volumes.count} have no container (${formatBytes(volumes.unusedBytes)})`}
+        >
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              Volumes often hold databases and cannot be restored, so Orchard never deletes them. Remove one yourself with docker volume rm.
+            </Text>
+            <Table
+              label="Largest volumes"
+              columns={[
+                { key: 'name', label: 'Volume', minWidth: 'sm' },
+                { key: 'used', label: 'Container', hideBelow: 'sm' },
+                { key: 'size', label: 'Size', align: 'end' }
+              ]}
+              rows={volumes.largest.map((volume) => ({
+                key: volume.name,
+                cells: { name: volume.name, used: volume.inUse ? 'yes' : 'none', size: formatBytes(volume.sizeBytes) }
+              }))}
+              maxHeight="md"
+            />
+          </Stack>
+        </Collapsible>
+      ) : null}
+    </Stack>
   )
 }
 
@@ -290,7 +572,7 @@ function LastClean({ report }: { report: CleanReport }) {
   )
 }
 
-export default function Panel() {
+function WorktreesTab() {
   const result = read(scanResult)
   const task = read(busy)
   const step = read(progress)
@@ -299,38 +581,19 @@ export default function Panel() {
   const focus = read(focused)
   const focusedItem = focus ? read(items).find((item) => item.key === focus) : undefined
   const report = read(lastClean)
-  const error = read(failure)
-  const info = read(notice)
-  const volume = read(disk)
 
   return (
     <Stack gap="md">
-      <Row justify="between">
-        <Heading>Worktrees</Heading>
-        <IconButton icon="refresh" label="Scan again" disabled={task !== null} onPress={() => void startScan()} />
-      </Row>
-
       {task ? (
         <Progress
           label={step?.message ?? (task === 'scan' ? 'Scanning' : 'Cleaning')}
           value={step && step.total > 0 ? Math.round((step.done / step.total) * 100) : 0}
         />
       ) : null}
-      {error ? (
-        <Callout tone="danger" title="Something went wrong">
-          <Text size="sm">{error}</Text>
-        </Callout>
-      ) : null}
-
-      {volume ? (
-        <DiskLine volume={volume} threshold={read(diskThreshold)} />
-      ) : null}
-      {result ? <Summary result={result} /> : null}
-
       <Select
         label="Show"
         value={read(filter)}
-        options={FILTERS}
+        options={read(filterOptions)}
         onChange={(value) => {
           set(filter, value as Filter)
           set(focused, null)
@@ -362,7 +625,7 @@ export default function Panel() {
         onSelectionChange={({ keys }) => set(selected, keys)}
         onRowAction={({ key }) => set(focused, key)}
         loading={!result}
-        emptyText={result ? 'Nothing here.' : task === 'scan' ? 'Scanning…' : 'Loading the last scan…'}
+        emptyText={result ? read(filter) === 'suggested' ? 'Nothing to clean. Choose Everything to see what is kept and why.' : 'Nothing here.' : task === 'scan' ? 'Scanning…' : 'Loading the last scan…'}
         maxHeight="lg"
       />
 
@@ -380,11 +643,6 @@ export default function Panel() {
         </Button>
       </Row>
 
-      {info ? (
-        <Text size="xs" tone="warning">
-          {info}
-        </Text>
-      ) : null}
       {read(confirming) && chosen.length > 0 ? <ConfirmBox chosen={chosen} /> : null}
       {focusedItem ? <Details item={focusedItem} /> : null}
       {report ? <LastClean report={report} /> : null}
@@ -406,6 +664,50 @@ export default function Panel() {
           </Stack>
         </Collapsible>
       ) : null}
+    </Stack>
+  )
+}
+
+const withSize = (label: string, bytes: number) => (bytes > 0 ? `${label} · ${formatBytes(bytes)}` : label)
+
+export default function Panel() {
+  const error = read(failure)
+  const volume = read(disk)
+  const usage = read(docker)
+  const dockerTask = read(dockerBusy)
+  const hasDocker = usage !== null && usage.status !== 'missing'
+  const worktreeBytes = read(suggestedBytes)
+  const dockerBytes = dockerFreeBytes(usage)
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Heading>Orchard</Heading>
+        <IconButton
+          icon="refresh"
+          label="Scan again"
+          disabled={read(busy) !== null && dockerTask !== null}
+          onPress={() => void refreshAll()}
+        />
+      </Row>
+      {error ? (
+        <Callout tone="danger" title="Something went wrong">
+          <Text size="sm">{error}</Text>
+        </Callout>
+      ) : null}
+      {volume ? <DiskOverview volume={volume} threshold={read(diskThreshold)} freeable={worktreeBytes + dockerBytes} /> : null}
+      <SafeClean />
+      {hasDocker ? (
+        <Tabs label="What to clean" value={read(tab) ?? 'worktrees'} onChange={(value) => set(tab, value === 'docker' ? 'docker' : 'worktrees')}>
+          <Tab value="worktrees" label={withSize('Worktrees', worktreeBytes)}>
+            <WorktreesTab />
+          </Tab>
+          <Tab value="docker" label={withSize('Docker', dockerBytes)}>
+            <DockerTab usage={usage} task={dockerTask} report={read(lastDockerClean)} />
+          </Tab>
+        </Tabs>
+      ) : (
+        <WorktreesTab />
+      )}
     </Stack>
   )
 }

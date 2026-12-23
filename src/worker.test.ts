@@ -1,8 +1,13 @@
-import { existsSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { buildFixture } from './test-fixture'
 import type { ScanResult } from './model'
 import * as main from './worker'
+
+// No test here may reach the real Docker of the machine it runs on.
+process.env.ORCHARD_DOCKER = '/nonexistent/docker'
 
 async function waitFor<T>(read: () => T | undefined, ms = 60_000): Promise<T> {
   const until = Date.now() + ms
@@ -118,4 +123,44 @@ test('the disk alert threshold is read safely', () => {
   assert.equal(main.diskThreshold(0), 0)
   assert.equal(main.diskThreshold(150), 99)
   assert.equal(main.diskThreshold(-5), 0)
+})
+
+test('cleans Docker through its own prune commands and never asks for volumes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchard-docker-'))
+  const fake = join(dir, 'docker')
+  const log = join(dir, 'log')
+  const df = JSON.stringify({ Images: [], Volumes: [], BuildCache: [{ ID: 'a', InUse: 'false', Shared: 'false', Size: '2GB' }] })
+  writeFileSync(
+    fake,
+    `#!/bin/sh
+echo "$BUILDX_BUILDER|$*" >> '${log}'
+case "$*" in
+  'context show') echo here ;;
+  'context inspect'*) echo unix:///var/run/docker.sock ;;
+  *'system df'*) echo '${df}' ;;
+  *'builder prune'*) printf 'ID\\nTotal:\\t2GB\\n' ;;
+esac
+`
+  )
+  chmodSync(fake, 0o755)
+  process.env.ORCHARD_DOCKER = fake
+  try {
+    const worker = await mountWorker(main, { host: mockHost({ settings: { diskAlertPercent: 0 } }) })
+    assert.deepEqual(await worker.request('orchard.dockerClean', { targets: ['cache'] }), { started: false }, 'nothing read yet')
+    assert.deepEqual(await worker.request('orchard.docker', {}), { started: true })
+    await waitFor(() => worker.posts.find((post) => post.event === 'orchard.dockerChanged'))
+    assert.deepEqual(await worker.request('orchard.dockerClean', { targets: ['volumes'] as never }), { started: false })
+    assert.deepEqual(await worker.request('orchard.dockerClean', { targets: ['cache'] }), { started: true })
+    await waitFor(() => (worker.posts.filter((post) => post.event === 'orchard.dockerChanged').length > 1 ? true : undefined))
+    const state = await worker.request('orchard.state', {})
+    assert.equal(state.lastDockerClean?.freedBytes, 2e9)
+    const calls = readFileSync(log, 'utf8')
+    assert.match(calls, /^here\|--context here builder prune --force$/m)
+    assert.equal(/volume|image prune/.test(calls), false)
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    process.env.ORCHARD_DOCKER = '/nonexistent/docker'
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

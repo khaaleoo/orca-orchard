@@ -23,7 +23,8 @@ folder is long gone, and folders nothing registers anymore. Each can carry its o
 
 Orchard lists them all in one sidebar panel with their size, last activity and Git state,
 suggests what is safe to remove, and removes what you pick — keeping anything that could lose work. It
-also watches the disk and tells you when it passes 80% full, before a build fails for lack of space.
+also watches the disk and tells you when it passes 80% full, before a build fails for lack of space. If you
+use Docker, a second tab shows what it holds and cleans its build cache and unused images.
 
 ## Install
 
@@ -35,13 +36,13 @@ orca plugin install khaaleoo/orca-orchard
 ```
 
 Orchard needs Orca **1.4.259** or newer. It runs as a full-access (`trusted-worker`) plugin
-because it runs `git`, `du`, `lsof` and the Trash command on your machine; Orca shows the access it asks for before
+because it runs `git`, `du`, `lsof`, `docker` (if installed) and the Trash command on your machine; Orca shows the access it asks for before
 you approve it:
 
 | Capability | Why |
 | --- | --- |
 | `workspace:read` | Know which worktrees are Orca workspaces, and whether an agent is working in one |
-| `storage:own` | Keep the last scan and the last clean report |
+| `storage:own` | Keep the last scan, the last Docker reading and the last clean reports |
 | `settings:own` | Read Orchard's own settings |
 | `notifications:show` | Tell you when the disk passes the alert threshold |
 
@@ -53,19 +54,57 @@ you approve it:
    Double-click a row for its path, repository, branch and why it is safe or kept.
 3. Press **Select suggested** (or pick rows yourself), then **Clean**, read the confirmation, and
    press **Clean now**. The panel reports what was removed and how much space came back.
+4. With Docker installed, open the **Docker** tab, tick what to free, and press **Clean Docker**.
+
+## Clean safe items
+
+The button under the disk bar cleans both tabs at once, after one confirmation. Nobody looks at
+each row there, so its rules are stricter than the **Suggested** list. It takes only:
+
+- suggested worktrees and empty stray folders that nobody touched for the idle days (at least one
+  day), **even when merged**: a worktree just made from `main` already counts as merged;
+- registrations of missing folders, unless the folder was on a removable or network volume, which may
+  only be unplugged, or had no branch;
+- Docker's build cache.
+
+It never takes Docker images, volumes, or a worktree with ignored files such as `.env`, even if you
+turned that rule off. Everything is checked again right before removal, including whether it was
+used since the scan. What it costs you: a removed worktree must be created and installed again if
+you want it back (its branch stays unless you chose to delete merged branches), and the next Docker
+builds are slower.
 
 ## Disk alert
 
 Orchard shows how full your disk is in Orca's status bar (**Disk 82%**), yellow from the alert
 threshold and red 10 points above it. Press it to open the right sidebar, where the Orchard panel
 lives. When the disk passes the threshold (80% by default), Orchard sends a desktop notification
-that says how much is free and how much Orchard suggests cleaning.
+that says how much is free and how much Orchard can clean, Docker included.
 
 It checks the disks holding your home folder and the worktree roots every 5 minutes, after each
 new Orca workspace, and after a clean. It alerts once when the disk crosses the threshold, again
 if it gets 5 points fuller or a day later, and stays quiet once the disk drops 2 points below.
 Set **Disk alert threshold** to `0` to turn alerts off. "Full" counts everything not available to
 you, so on macOS it includes the other volumes sharing the disk, as Finder does.
+
+## Docker
+
+The Docker tab appears when the `docker` CLI is installed, and works with any Docker on this
+machine (Docker Desktop, OrbStack, Colima, Docker Engine).
+
+| | What Orchard does |
+| --- | --- |
+| **Build cache** | `docker builder prune`. Ticked at first: the next build makes it again, only slower |
+| **Unused images** | `docker image prune --all` for images no container uses. Not ticked at first: you pull or build them again, and one you built here and never pushed exists nowhere else |
+| **Volumes** | Shown with their size, never deleted. They often hold databases, and there is no Trash for them |
+
+- Docker skips whatever a container (running or stopped) or a running build uses at that moment.
+- Images built or pulled in the last 24 hours stay, in case a build is about to start a container.
+  Docker's classic image store only knows the build date, so there an old image pulled today can go.
+- If the current Docker context points at another machine, Orchard neither reads nor cleans it. If
+  the context changed since you looked, the clean is refused.
+- Orchard never starts Docker. Sizes are estimates, since images and cache share layers.
+- Docker Desktop keeps its data in one disk image, so your disk may show the freed space only after
+  a while or after Docker Desktop restarts.
 
 ## What it finds
 
@@ -175,6 +214,7 @@ changes after the scan) and checks that Orchard keeps the folder. `src/` holds e
 | `model.ts` | Item types and the safety rules (pure, shared by panel and worker) |
 | `scan.ts`, `git-facts.ts` | Finding repositories, worktrees and strays, and reading their Git state |
 | `clean.ts` | Re-checking and removing each item the right way for its kind |
+| `docker.ts` | Reading Docker's disk use and pruning cache and images |
 | `worker.ts` | Background scan and clean jobs behind the panel's requests, and the disk watch |
 | `panel.tsx` | The sidebar panel |
 

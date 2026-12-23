@@ -5,24 +5,35 @@
 import { homedir } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { clean } from './clean'
+import { cleanDocker, readDocker } from './docker'
 import { diskReadings } from './exec'
 import {
   decideDiskAlert,
   diskTone,
+  dockerFreeBytes,
   formatBytes,
   NO_DISK_ALERT,
+  sweepable,
   totalBytes,
   type DiskAlertState,
   type DiskReading,
+  type DockerCleanReport,
+  type DockerTarget,
+  type DockerUsage,
+  type Item,
   type Rules,
-  type ScanResult
+  type ScanResult,
+  type SweepReport
 } from './model'
-import type { BusyTask, CleanReport } from './protocol'
+import type { BusyTask, CleanReport, DockerTask } from './protocol'
 import { scan, type OrcaView } from './scan'
 
 const LAST_SCAN = 'lastScan'
 const LAST_CLEAN = 'lastClean'
 const DISK_ALERT = 'diskAlert'
+const DOCKER = 'docker'
+const LAST_DOCKER_CLEAN = 'lastDockerClean'
+const LAST_SWEEP = 'lastSweep'
 const DISK_CHECK_MS = 5 * 60 * 1000
 
 type Settings = {
@@ -61,12 +72,22 @@ export function diskThreshold(value: unknown): number {
 }
 
 /** The text of the disk notification, pointing at what Orchard could free. */
-export function diskAlertMessage(reading: DiskReading, last: ScanResult | null): { title: string; body: string } {
+export function diskAlertMessage(
+  reading: DiskReading,
+  last: ScanResult | null,
+  docker: DockerUsage | null = null
+): { title: string; body: string } {
   const suggested = last?.items.filter((item) => item.suggested) ?? []
   const free = `${formatBytes(reading.freeBytes)} free of ${formatBytes(reading.totalBytes)}`
+  const dockerBytes = dockerFreeBytes(docker)
+  const parts = [
+    suggested.length > 0 ? `${suggested.length} worktree item(s), about ${formatBytes(totalBytes(suggested))}` : null,
+    // Not worth a mention in an alert below 100 MB.
+    dockerBytes >= 100 * 1024 ** 2 ? `about ${formatBytes(dockerBytes)} of Docker build cache and unused images` : null
+  ].filter(Boolean)
   const action =
-    suggested.length > 0
-      ? `Orchard suggests ${suggested.length} item(s), about ${formatBytes(totalBytes(suggested))}: open Orchard in the right sidebar.`
+    parts.length > 0
+      ? `Orchard can clean ${parts.join(' and ')}: open Orchard in the right sidebar.`
       : 'Open Orchard in the right sidebar to see what can be cleaned.'
   return { title: `Disk ${reading.percent}% full`, body: `${free}. ${action}` }
 }
@@ -118,6 +139,11 @@ async function agentActiveNow(orca: OrcaWorkerApi, id: string): Promise<boolean>
   const workspace = view.workspaces.find((candidate) => candidate.id === id)
   // Gone from a complete list: Orca no longer runs anything there. Otherwise trust its status.
   return workspace ? workspace.agentActive : view.truncated
+}
+
+/** When Orca last saw activity in one workspace, asked right now. */
+async function activityAtNow(orca: OrcaWorkerApi, id: string): Promise<number | null> {
+  return (await readOrcaView(orca)).workspaces.find((candidate) => candidate.id === id)?.lastActivityAt ?? null
 }
 
 /** At most one post per interval (Orca drops posts past 200 per 10 s); the last step always goes. */
@@ -177,6 +203,28 @@ export default function activate(orca: OrcaWorkerApi): void {
   let busy: BusyTask = null
   let disk: DiskReading | null = null
   let checking = false
+  let dockerBusy: DockerTask = null
+
+  const storedDocker = async () => ((await orca.storage.get(DOCKER)) as DockerUsage | null) ?? null
+
+  /** Reads Docker's disk use and stores it. Never throws. */
+  const refreshDocker = async (): Promise<DockerUsage | null> => {
+    if (dockerBusy) {
+      return storedDocker().catch(() => null)
+    }
+    dockerBusy = 'read'
+    try {
+      const usage = await readDocker()
+      await orca.storage.set(DOCKER, usage)
+      return usage
+    } catch (error) {
+      orca.log(`docker check failed: ${String(error)}`)
+      return null
+    } finally {
+      dockerBusy = null
+      orca.panels.post('orchard.dockerChanged', { at: Date.now() })
+    }
+  }
 
   /**
    * Reads how full the disks holding your home folder and the worktree roots are, shows the fullest
@@ -211,7 +259,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const state = ((await orca.storage.get(DISK_ALERT)) as DiskAlertState | null) ?? NO_DISK_ALERT
       const decision = decideDiskAlert(fullest, threshold, state, Date.now())
       if (decision.notify) {
-        const shown = await orca.host.call('notifications.show', diskAlertMessage(fullest, last)).catch(() => ({ delivered: false }))
+        const shown = await orca.host
+          .call('notifications.show', diskAlertMessage(fullest, last, await refreshDocker()))
+          .catch(() => ({ delivered: false }))
         orca.log(`disk ${fullest.percent}% on ${fullest.mount}: alert ${shown.delivered ? 'shown' : 'not delivered'}`)
       }
       if (decision.state.alertedAt !== state.alertedAt || decision.state.alertedPercent !== state.alertedPercent) {
@@ -261,12 +311,66 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /** Cleans, stores the report and tells the panel; null when it failed. The caller owns `busy`. */
+  const cleanItems = async (items: readonly Item[], onlyQuiet: boolean): Promise<CleanReport | null> => {
+    try {
+      const settings = await readSettings(orca)
+      const outcomes = await clean(items, {
+        deleteMergedBranches: settings.deleteMergedBranches,
+        // One press must never take an .env, whatever the setting says.
+        rules: onlyQuiet ? { ...settings.rules, keepIgnored: true } : settings.rules,
+        onlyQuiet,
+        agentActive: (id) => agentActiveNow(orca, id),
+        orcaActivityAt: (id) => activityAtNow(orca, id),
+        onProgress: throttle(
+          (message: string, done: number, total: number) => orca.panels.post('orchard.progress', { task: 'clean', message, done, total }),
+          (_message, done, total) => done >= total
+        )
+      })
+      const removed = outcomes.filter((outcome) => outcome.ok)
+      // Failures first, so a long report trimmed to fit still shows what was kept and why.
+      const listed = [...outcomes.filter((outcome) => !outcome.ok), ...removed].slice(0, MAX_OUTCOMES)
+      const report: CleanReport = {
+        at: Date.now(),
+        outcomes: listed,
+        total: outcomes.length,
+        removed: removed.length,
+        freedBytes: removed.reduce((sum, outcome) => sum + outcome.freedBytes, 0)
+      }
+      await orca.storage.set(LAST_CLEAN, report)
+      // Only a small notice: the report itself is read with orchard.state.
+      orca.panels.post('orchard.cleaned', { at: report.at, removed: report.removed, total: report.total })
+      orca.log(`clean: ${report.removed}/${report.total} removed`)
+      return report
+    } catch (error) {
+      orca.panels.post('orchard.failed', { task: 'clean', message: String(error) })
+      return null
+    }
+  }
+
+  /** Prunes and stores the report; null when it failed. The caller owns `dockerBusy`. */
+  const pruneDocker = async (targets: readonly DockerTarget[], context: string): Promise<DockerCleanReport | null> => {
+    try {
+      const report = await cleanDocker(targets, context)
+      await orca.storage.set(LAST_DOCKER_CLEAN, report)
+      orca.log(`docker clean: ${report.lines.join('; ')}`)
+      return report
+    } catch (error) {
+      orca.log(`docker clean failed: ${String(error)}`)
+      return null
+    }
+  }
+
   orca.panels.handle('orchard.state', async () => ({
     busy,
     last: ((await orca.storage.get(LAST_SCAN)) as ScanResult | null) ?? null,
     lastClean: readReport(await orca.storage.get(LAST_CLEAN)),
     disk,
-    diskAlertPercent: (await readSettings(orca)).diskAlertPercent
+    ...(await readSettings(orca).then(({ diskAlertPercent, rules }) => ({ diskAlertPercent, idleDays: rules.idleDays }))),
+    lastSweep: ((await orca.storage.get(LAST_SWEEP)) as SweepReport | null) ?? null,
+    docker: await storedDocker(),
+    dockerBusy,
+    lastDockerClean: ((await orca.storage.get(LAST_DOCKER_CLEAN)) as DockerCleanReport | null) ?? null
   }))
 
   orca.panels.handle('orchard.scan', async () => {
@@ -274,6 +378,32 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { started: false }
     }
     void runScan()
+    return { started: true }
+  })
+
+  orca.panels.handle('orchard.docker', async () => {
+    if (dockerBusy) {
+      return { started: false }
+    }
+    void refreshDocker()
+    return { started: true }
+  })
+
+  orca.panels.handle('orchard.dockerClean', async ({ targets }) => {
+    const wanted = (['images', 'cache'] as const).filter((target) => targets.includes(target))
+    const usage = await storedDocker()
+    if (dockerBusy || wanted.length === 0 || usage?.status !== 'ready' || !usage.context) {
+      return { started: false }
+    }
+    const { context } = usage
+    dockerBusy = 'clean'
+    void (async () => {
+      await pruneDocker(wanted, context)
+      dockerBusy = null
+      // Show what is left, in Docker and on the disk.
+      await refreshDocker()
+      await checkDisk()
+    })()
     return { started: true }
   })
 
@@ -286,40 +416,54 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     busy = 'clean'
     void (async () => {
-      try {
-        const settings = await readSettings(orca)
-        const outcomes = await clean(items, {
-          deleteMergedBranches: settings.deleteMergedBranches,
-          rules: settings.rules,
-          agentActive: (id) => agentActiveNow(orca, id),
-          onProgress: throttle(
-            (message: string, done: number, total: number) => orca.panels.post('orchard.progress', { task: 'clean', message, done, total }),
-            (_message, done, total) => done >= total
-          )
-        })
-        const removed = outcomes.filter((outcome) => outcome.ok)
-        // Failures first, so a long report trimmed to fit still shows what was kept and why.
-        const listed = [...outcomes.filter((outcome) => !outcome.ok), ...removed].slice(0, MAX_OUTCOMES)
-        const report = {
-          at: Date.now(),
-          outcomes: listed,
-          total: outcomes.length,
-          removed: removed.length,
-          freedBytes: removed.reduce((sum, outcome) => sum + outcome.freedBytes, 0)
-        }
-        await orca.storage.set(LAST_CLEAN, report)
-        // Only a small notice: the report itself is read with orchard.state.
-        orca.panels.post('orchard.cleaned', { at: report.at, removed: report.removed, total: report.total })
-        orca.log(`clean: ${outcomes.filter((outcome) => outcome.ok).length}/${outcomes.length} removed`)
+      const report = await cleanItems(items, false)
+      busy = null
+      if (report) {
         void checkDisk()
-      } catch (error) {
-        orca.panels.post('orchard.failed', { task: 'clean', message: String(error) })
-      } finally {
-        busy = null
       }
       // Show what is left.
       await runScan()
     })()
     return { started: true, count: items.length }
+  })
+
+  orca.panels.handle('orchard.sweep', async ({ keys, cache }) => {
+    const [settings, last, usage] = await Promise.all([
+      readSettings(orca),
+      orca.storage.get(LAST_SCAN) as Promise<ScanResult | null>,
+      storedDocker()
+    ])
+    const wanted = new Set(keys)
+    const now = Date.now()
+    // The panel's list is only a request: the rules are applied here again.
+    const items = (last?.items ?? []).filter((item) => wanted.has(item.key) && sweepable(item, now, settings.rules.idleDays))
+    const context = cache === true && usage?.status === 'ready' ? usage.context : null
+    if (busy || dockerBusy || (items.length === 0 && !context)) {
+      return { started: false }
+    }
+    if (items.length > 0) {
+      busy = 'clean'
+    }
+    if (context) {
+      dockerBusy = 'clean'
+    }
+    void (async () => {
+      const [cleaned, pruned] = await Promise.all([
+        items.length > 0 ? cleanItems(items, true).finally(() => (busy = null)) : null,
+        context ? pruneDocker(['cache'], context).finally(() => (dockerBusy = null)) : null
+      ])
+      const report: SweepReport = {
+        at: Date.now(),
+        removed: cleaned?.removed ?? 0,
+        total: items.length,
+        freedBytes: (cleaned?.freedBytes ?? 0) + (pruned?.freedBytes ?? 0),
+        cacheOk: context ? pruned?.ok === true : null
+      }
+      await orca.storage.set(LAST_SWEEP, report).catch((error: unknown) => orca.log(`could not store the report: ${String(error)}`))
+      // Show what is left. A scan the person started meanwhile already does.
+      await Promise.all([context ? refreshDocker() : null, items.length > 0 && !busy ? runScan() : null])
+      await checkDisk()
+    })()
+    return { started: true }
   })
 }

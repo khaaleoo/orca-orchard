@@ -36,7 +36,12 @@ const scan = {
   durationMs: 4200,
   items: [
     item('/Users/me/orca/workspaces/app/merged', {}),
-    item('/Users/me/orca/workspaces/app/dirty', { dirtyFiles: 2, blockers: ['dirty'], suggested: false }),
+    item('/Users/me/orca/workspaces/app/dirty', {
+      dirtyFiles: 2,
+      blockers: ['dirty'],
+      suggested: false,
+      deps: { folders: ['node_modules', 'dist'], sizes: [GB, GB / 4], bytes: 1.25 * GB, sharedBytes: 0 }
+    }),
     item('/Users/me/orca/workspaces/app/empty', { kind: 'stray', strayReason: 'empty', sizeBytes: 0 })
   ]
 }

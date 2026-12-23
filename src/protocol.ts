@@ -1,5 +1,5 @@
 // The panel ↔ worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-import type { CleanOutcome, DiskReading, DockerCleanReport, DockerTarget, DockerUsage, ScanResult, SweepReport } from './model'
+import type { CleanOutcome, DepsReport, DiskReading, DockerCleanReport, DockerTarget, DockerUsage, ScanResult, SweepReport } from './model'
 
 export type BusyTask = 'scan' | 'clean' | null
 
@@ -30,6 +30,7 @@ export type OrchardState = {
   /** The idle days setting, which "Clean safe items" goes by. */
   idleDays: number
   lastSweep: SweepReport | null
+  lastDepsClean: DepsReport | null
 }
 
 declare module 'orca' {
@@ -46,6 +47,11 @@ declare module 'orca' {
      * cache when asked. Never images or volumes.
      */
     'orchard.sweep': { input: { keys: string[]; cache: boolean }; output: { started: boolean } }
+    /**
+     * Deletes the dependency and build folders of these worktrees, as the scan with this time listed
+     * them; refused when another scan has replaced it.
+     */
+    'orchard.cleanDeps': { input: { keys: string[]; scannedAt: number }; output: { started: boolean } }
     /** Reads Docker's disk use again in the background. */
     'orchard.docker': { input: Record<string, never>; output: { started: boolean } }
     /** Prunes build cache and/or unused images in the background; volumes cannot be asked for. */

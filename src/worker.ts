@@ -5,16 +5,19 @@
 import { homedir } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { clean } from './clean'
+import { cleanDeps } from './deps'
 import { cleanDocker, readDocker } from './docker'
 import { diskReadings } from './exec'
 import {
   decideDiskAlert,
+  depsBlockers,
   diskTone,
   dockerFreeBytes,
   formatBytes,
   NO_DISK_ALERT,
   sweepable,
   totalBytes,
+  type DepsReport,
   type DiskAlertState,
   type DiskReading,
   type DockerCleanReport,
@@ -34,6 +37,7 @@ const DISK_ALERT = 'diskAlert'
 const DOCKER = 'docker'
 const LAST_DOCKER_CLEAN = 'lastDockerClean'
 const LAST_SWEEP = 'lastSweep'
+const LAST_DEPS = 'lastDepsClean'
 const DISK_CHECK_MS = 5 * 60 * 1000
 
 type Settings = {
@@ -174,7 +178,8 @@ export function readReport(stored: unknown): CleanReport | null {
   }
 }
 
-const MAX_ITEMS = 2500
+// Each item is up to seven objects (its lists and its dependency facts).
+const MAX_ITEMS = 1400
 const MAX_OUTCOMES = 500
 
 const byteSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8')
@@ -367,6 +372,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     lastClean: readReport(await orca.storage.get(LAST_CLEAN)),
     disk,
     ...(await readSettings(orca).then(({ diskAlertPercent, rules }) => ({ diskAlertPercent, idleDays: rules.idleDays }))),
+    lastDepsClean: ((await orca.storage.get(LAST_DEPS)) as DepsReport | null) ?? null,
     lastSweep: ((await orca.storage.get(LAST_SWEEP)) as SweepReport | null) ?? null,
     docker: await storedDocker(),
     dockerBusy,
@@ -425,6 +431,38 @@ export default function activate(orca: OrcaWorkerApi): void {
       await runScan()
     })()
     return { started: true, count: items.length }
+  })
+
+  orca.panels.handle('orchard.cleanDeps', async ({ keys, scannedAt }) => {
+    const last = (await orca.storage.get(LAST_SCAN)) as ScanResult | null
+    const wanted = new Set(keys)
+    const items = (last?.items ?? []).filter((item) => wanted.has(item.key) && item.deps && depsBlockers(item).length === 0)
+    // Another scan may list other folders than the ones the person confirmed.
+    if (busy || items.length === 0 || last?.scannedAt !== scannedAt) {
+      return { started: false }
+    }
+    busy = 'clean'
+    void (async () => {
+      try {
+        const report = await cleanDeps(items, {
+          agentActive: (id) => agentActiveNow(orca, id),
+          onProgress: throttle(
+            (message: string, done: number, total: number) => orca.panels.post('orchard.progress', { task: 'clean', message, done, total }),
+            (_message, done, total) => done >= total
+          )
+        })
+        await orca.storage.set(LAST_DEPS, { ...report, outcomes: report.outcomes.slice(0, MAX_OUTCOMES) })
+        orca.log(`dependencies: ${report.folders} folder(s) in ${report.cleaned}/${report.total} worktrees, estimated ${report.estimatedBytes}, freed ${report.freedBytes}`)
+      } catch (error) {
+        orca.panels.post('orchard.failed', { task: 'clean', message: String(error) })
+      } finally {
+        busy = null
+      }
+      void checkDisk()
+      // Show what is left.
+      await runScan()
+    })()
+    return { started: true }
   })
 
   orca.panels.handle('orchard.sweep', async ({ keys, cache }) => {

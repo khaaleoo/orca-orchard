@@ -67,11 +67,43 @@ each row there, so its rules are stricter than the **Suggested** list. It takes 
   only be unplugged, or had no branch;
 - Docker's build cache.
 
-It never takes Docker images, volumes, or a worktree with ignored files such as `.env`, even if you
+It never takes Docker images, volumes, the dependencies of worktrees that stay, or a worktree with ignored files such as `.env`, even if you
 turned that rule off. Everything is checked again right before removal, including whether it was
 used since the scan. What it costs you: a removed worktree must be created and installed again if
 you want it back (its branch stays unless you chose to delete merged branches), and the next Docker
 builds are slower.
+
+## Dependencies and build output
+
+A worktree Orchard keeps, because it holds unfinished work, can still carry gigabytes of
+`node_modules` and build output. Open **Dependencies and build output** at the bottom of the
+Worktrees tab to delete only those folders. The code stays, uncommitted and unpushed work included.
+Reinstall and rebuild before using the worktree again: the folders are deleted, not moved to the Trash.
+
+Only worktrees idle for the idle days start ticked. Before deleting, Orchard lists every folder.
+
+**What it deletes:** folders that Git ignores, that hold no tracked file, and whose name is on the list
+Orchard already treats as build output (`node_modules`, `dist`, `build`, `.next`, `target`, `.venv`,
+`coverage` and similar). At most 100 folders per worktree at a time.
+
+**What it never deletes:** `.env` and any other ignored file, `tmp`, `logs` and `.husky/_` (no install
+brings the old content back, or its loss goes unnoticed), a symlinked folder or anything behind one, a
+folder holding a Git checkout, build output holding an `.env`, and a repository's main checkout.
+
+**When it skips a worktree:** it is locked, a process runs inside, an agent works or waits there, or
+the process list cannot be read. All of this is checked again right before deleting.
+
+**How much it frees** depends on the package manager. Measured on APFS with the same packages:
+
+| | Size (`du`) | Free space gained |
+| --- | --- | --- |
+| npm | 616 MB | 633 MB |
+| pnpm | 593 MB | 17 MB |
+| bun | 597 MB | 18 MB |
+
+pnpm and bun share files with their own store (uv does so by default too), so Orchard shows
+"little" for them. Afterwards it reports the change in free disk space, which other programs
+writing at the same time also move.
 
 ## Disk alert
 
@@ -214,6 +246,7 @@ changes after the scan) and checks that Orchard keeps the folder. `src/` holds e
 | `model.ts` | Item types and the safety rules (pure, shared by panel and worker) |
 | `scan.ts`, `git-facts.ts` | Finding repositories, worktrees and strays, and reading their Git state |
 | `clean.ts` | Re-checking and removing each item the right way for its kind |
+| `deps.ts` | Finding and deleting dependency and build folders while the worktree stays |
 | `docker.ts` | Reading Docker's disk use and pruning cache and images |
 | `worker.ts` | Background scan and clean jobs behind the panel's requests, and the disk watch |
 | `panel.tsx` | The sidebar panel |

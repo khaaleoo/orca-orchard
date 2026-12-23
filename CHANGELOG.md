@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Dependencies and build output**: a new section in the Worktrees tab deletes `node_modules`,
+  `dist` and similar folders and keeps the worktree, its uncommitted and unpushed work included.
+  It shows what each worktree would free, starts with only idle worktrees ticked, lists every folder
+  before deleting, and reports the change in free disk space afterwards.
+- It says when deleting frees little: pnpm, bun and uv share files with their own store.
+- It is not part of **Clean safe items**.
+
 ## 0.2.0
 
 - New Docker tab: shows build cache, images no container uses, and volumes, and cleans the first two

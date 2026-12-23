@@ -63,6 +63,8 @@ export type ItemFacts = {
    * ignored files); null when Git could not tell. Missing in scans saved by older versions.
    */
   submoduleWork?: string[] | null
+  /** Dependency and build folders that can go while the code stays; missing in older scans. */
+  deps?: DepsFacts | null
   /** Orca reports an agent working or waiting for permission in this workspace. */
   agentActive: boolean
   strayReason: StrayReason | null
@@ -358,4 +360,57 @@ export type SweepReport = {
   freedBytes: number
   /** Whether the build cache was cleaned; null when it was not part of it. */
   cacheOk: boolean | null
+}
+
+/** Dependency and build folders of one worktree, relative to it. */
+export type DepsFacts = {
+  folders: string[]
+  /** What deleting each folder should free, in the order of `folders`; 0 for a shared one. */
+  sizes: number[]
+  /** The sum of `sizes`. */
+  bytes: number
+  /** Size of files shared with a package store (pnpm, bun, uv), which deleting barely frees. */
+  sharedBytes: number
+}
+
+/** Folders listed and deleted per worktree at a time; a later scan finds the rest. */
+export const MAX_DEPS_FOLDERS = 100
+
+/**
+ * Allow-listed names whose old content no install or build brings back (notes in tmp, logs), or
+ * whose loss goes unnoticed (.husky/_ silently turns Git hooks off).
+ */
+const NOT_REINSTALLED = new Set(['tmp', '.tmp', 'logs', '_'])
+
+const lastPart = (folder: string) => folder.replace(/\/+$/, '').split('/').at(-1) ?? ''
+
+/** Whether an ignored folder is itself (not just inside) build output or dependencies. */
+export function isRemovableFolder(folder: string): boolean {
+  const name = lastPart(folder)
+  return REBUILDABLE.has(name) && !NOT_REINSTALLED.has(name)
+}
+
+export function isDependencyFolder(folder: string): boolean {
+  return ['node_modules', '.venv', 'venv', 'Pods'].includes(lastPart(folder))
+}
+
+/** Why a worktree's dependencies must stay. Uncommitted or unpushed work is no reason: code is not touched. */
+export function depsBlockers(item: Item): Blocker[] {
+  return item.blockers.filter((blocker) => ['locked', 'running', 'process-unknown', 'agent-active'].includes(blocker))
+}
+
+/** Ticked at first: idle worktrees that would really give space back. */
+export function depsPreselected(item: Item, now: number, idleDays: number): boolean {
+  return (item.deps?.bytes ?? 0) > 0 && depsBlockers(item).length === 0 && isQuiet(item.lastActiveAt, now, idleDays)
+}
+
+export type DepsReport = {
+  at: number
+  total: number
+  cleaned: number
+  folders: number
+  estimatedBytes: number
+  /** Change in free disk space, which other programs also move; null when it could not be read. */
+  freedBytes: number | null
+  outcomes: CleanOutcome[]
 }

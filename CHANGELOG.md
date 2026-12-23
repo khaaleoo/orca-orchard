@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-- **Dependencies and build output**: a new section in the Worktrees tab deletes `node_modules`,
+- **Dependencies and builds**: a new section in the Worktrees tab deletes `node_modules`,
   `dist` and similar folders and keeps the worktree, its uncommitted and unpushed work included.
   It shows what each worktree would free, starts with only idle worktrees ticked, lists every folder
   before deleting, and reports the change in free disk space afterwards.

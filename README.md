@@ -76,7 +76,7 @@ builds are slower.
 ## Dependencies and build output
 
 A worktree Orchard keeps, because it holds unfinished work, can still carry gigabytes of
-`node_modules` and build output. Open **Dependencies and build output** at the bottom of the
+`node_modules` and build output. Open **Dependencies and builds** at the bottom of the
 Worktrees tab to delete only those folders. The code stays, uncommitted and unpushed work included.
 Reinstall and rebuild before using the worktree again: the folders are deleted, not moved to the Trash.
 

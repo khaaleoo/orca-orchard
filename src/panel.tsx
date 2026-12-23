@@ -36,6 +36,7 @@ import {
   KIND_LABELS,
   sweepable,
   totalBytes,
+  type Blocker,
   type DepsReport,
   type DiskReading,
   type DockerCleanReport,
@@ -108,7 +109,13 @@ const deps = derived(() => {
   const now = Date.now()
   const rows = read(items)
     .filter((item) => item.deps)
-    .sort((a, b) => (b.deps?.bytes ?? 0) - (a.deps?.bytes ?? 0))
+    // Idle ones first: they start ticked, and a tick below the fold would go unseen. The order does
+    // not follow the ticks, so rows stay put while the person picks.
+    .sort(
+      (a, b) =>
+        Number(depsPreselected(b, now, read(idleDays))) - Number(depsPreselected(a, now, read(idleDays))) ||
+        (b.deps?.bytes ?? 0) - (a.deps?.bytes ?? 0)
+    )
   const free = rows.filter((item) => depsBlockers(item).length === 0)
   const choice = read(depsChoice)
   const chosen = free.filter((item) => (choice ? choice.includes(item.key) : depsPreselected(item, now, read(idleDays))))
@@ -604,6 +611,9 @@ function LastClean({ report }: { report: CleanReport }) {
   )
 }
 
+/** Short enough for the column beside the name. */
+const DEPS_BLOCKED: Partial<Record<Blocker, string>> = { running: 'in use', 'agent-active': 'agent busy', 'process-unknown': 'unknown' }
+
 /** Frees dependency and build folders while the worktree and its code stay. */
 function DepsSection({ scannedAt }: { scannedAt: number }) {
   const { rows, free, chosen } = read(deps)
@@ -616,50 +626,10 @@ function DepsSection({ scannedAt }: { scannedAt: number }) {
   const bytes = depsBytes(chosen)
   return (
     <Collapsible
-      title={`Dependencies and build output · ${formatBytes(depsBytes(free))}`}
-      description="Deletes node_modules, dist and similar. Your code stays, uncommitted work too."
+      title={`Dependencies and builds · ${formatBytes(depsBytes(free))}`}
+      description="Free space, keep the code"
     >
       <Stack gap="sm">
-        <Table
-          label="Worktrees with dependencies"
-          columns={[
-            { key: 'name', label: 'Worktree', minWidth: 'sm' },
-            { key: 'folders', label: 'Folders', align: 'end', hideBelow: 'md' },
-            { key: 'state', label: 'State', hideBelow: 'sm' },
-            { key: 'size', label: 'Frees', align: 'end' }
-          ]}
-          rows={rows.map((item) => {
-            const blockers = depsBlockers(item)
-            return {
-              key: item.key,
-              disabled: blockers.length > 0,
-              cells: {
-                name: item.name,
-                folders: item.deps?.folders.length ?? 0,
-                state: blockers.length > 0 ? blockers.map((blocker) => BLOCKER_LABELS[blocker]).join(', ') : 'ready',
-                size: item.deps?.bytes ? formatBytes(item.deps.bytes) : 'little'
-              }
-            }
-          })}
-          selectionMode="multiple"
-          selected={chosen.map((item) => item.key)}
-          onSelectionChange={({ keys }) => {
-            set(confirmingDeps, false)
-            set(depsChoice, keys)
-          }}
-          emptyText="Nothing to delete."
-          maxHeight="md"
-        />
-        {free.length < rows.length ? (
-          <Text size="xs" muted>
-            {plural(rows.length - free.length, 'worktree')} in use or locked will stay.
-          </Text>
-        ) : null}
-        {shared > 0 ? (
-          <Text size="xs" muted>
-            "little": pnpm, bun and uv share files with their own store, so deleting them frees almost nothing.
-          </Text>
-        ) : null}
         {read(confirmingDeps) && chosen.length > 0 ? (
           <Callout tone="danger" title={`Delete these folders in ${plural(chosen.length, 'worktree')}, about ${formatBytes(bytes)}?`}>
             <Stack gap="sm">
@@ -672,7 +642,7 @@ function DepsSection({ scannedAt }: { scannedAt: number }) {
                 rows={chosen.flatMap((item) =>
                   (item.deps?.folders ?? []).map((folder, index) => ({
                     key: `${item.key}/${folder}`,
-                    cells: { folder: `${item.name}/${folder}`, size: item.deps?.sizes[index] ? formatBytes(item.deps.sizes[index] ?? 0) : 'little' }
+                    cells: { folder: `${folder} · ${item.name}`, size: item.deps?.sizes[index] ? formatBytes(item.deps.sizes[index] ?? 0) : 'little' }
                   }))
                 )}
                 maxHeight="sm"
@@ -692,20 +662,68 @@ function DepsSection({ scannedAt }: { scannedAt: number }) {
             </Stack>
           </Callout>
         ) : (
-          <Row>
-            <Button
-              tone="danger"
-              icon="delete"
-              disabled={chosen.length === 0 || working}
-              onPress={() => {
-                set(confirming, false)
-                set(confirmingSweep, false)
-                set(confirmingDeps, true)
+          <Stack gap="sm">
+            <Text size="xs" muted>
+              Deletes node_modules, dist and similar folders. Code stays, uncommitted work too. Idle worktrees start ticked.
+            </Text>
+            <Table
+              label="Worktrees with dependencies"
+              columns={[
+                { key: 'name', label: 'Worktree', minWidth: 'sm' },
+                { key: 'used', label: 'Last used' },
+                { key: 'size', label: 'Frees', align: 'end' }
+              ]}
+              rows={rows.map((item) => {
+                const blockers = depsBlockers(item)
+                return {
+                  key: item.key,
+                  disabled: blockers.length > 0,
+                  cells: {
+                    name: item.name,
+                    used:
+                      blockers.length > 0
+                        ? blockers.map((blocker) => DEPS_BLOCKED[blocker] ?? BLOCKER_LABELS[blocker]).join(', ')
+                        : item.lastActiveAt
+                          ? { type: 'relative', at: item.lastActiveAt, format: 'short' }
+                          : null,
+                    size: item.deps?.bytes ? formatBytes(item.deps.bytes) : 'little'
+                  }
+                }
+              })}
+              selectionMode="multiple"
+              selected={chosen.map((item) => item.key)}
+              onSelectionChange={({ keys }) => {
+                set(confirmingDeps, false)
+                set(depsChoice, keys)
               }}
-            >
-              {chosen.length > 0 ? `Delete folders · ${formatBytes(bytes)}` : 'Delete folders'}
-            </Button>
-          </Row>
+              emptyText="Nothing to delete."
+              maxHeight="md"
+            />
+            {free.length < rows.length ? (
+              <Text size="xs" muted>
+                {plural(rows.length - free.length, 'worktree')} in use or locked will stay.
+              </Text>
+            ) : null}
+            {shared > 0 ? (
+              <Text size="xs" muted>
+                "little": pnpm, bun and uv share files with their own store, so deleting them frees almost nothing.
+              </Text>
+            ) : null}
+            <Row>
+              <Button
+                tone="danger"
+                icon="delete"
+                disabled={chosen.length === 0 || working}
+                onPress={() => {
+                  set(confirming, false)
+                  set(confirmingSweep, false)
+                  set(confirmingDeps, true)
+                }}
+              >
+                {chosen.length > 0 ? `Delete in ${plural(chosen.length, 'worktree')} · ${formatBytes(bytes)}` : 'Delete folders'}
+              </Button>
+            </Row>
+          </Stack>
         )}
         {report ? <DepsResult report={report} /> : null}
       </Stack>

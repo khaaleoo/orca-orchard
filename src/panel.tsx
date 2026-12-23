@@ -25,6 +25,9 @@ import {
   type PanelContext
 } from 'orca'
 import {
+  BLOCKER_LABELS,
+  depsBlockers,
+  depsPreselected,
   describeItem,
   diskTone,
   dockerFreeBytes,
@@ -33,6 +36,7 @@ import {
   KIND_LABELS,
   sweepable,
   totalBytes,
+  type DepsReport,
   type DiskReading,
   type DockerCleanReport,
   type DockerTarget,
@@ -67,6 +71,10 @@ const confirmingDocker = atom(false)
 const idleDays = atom(7)
 const confirmingSweep = atom(false)
 const lastSweep = atom<SweepReport | null>(null)
+// Null until the person changes it: then the idle worktrees are ticked.
+const depsChoice = atom<readonly string[] | null>(null)
+const confirmingDeps = atom(false)
+const lastDepsClean = atom<DepsReport | null>(null)
 // Null until the first state arrives, which opens the tab with the most to clean.
 const tab = atom<'worktrees' | 'docker' | null>(null)
 const filter = atom<Filter>('filter', 'suggested', { persist: 'plugin' })
@@ -95,6 +103,18 @@ const sweep = derived(() => {
   const cacheBytes = usage?.status === 'ready' ? usage.cache.freeBytes : 0
   return { items: found, cacheBytes, bytes: totalBytes(found) + cacheBytes }
 })
+/** Worktrees with dependency or build folders, kept ones included, and the ones ticked for cleaning. */
+const deps = derived(() => {
+  const now = Date.now()
+  const rows = read(items)
+    .filter((item) => item.deps)
+    .sort((a, b) => (b.deps?.bytes ?? 0) - (a.deps?.bytes ?? 0))
+  const free = rows.filter((item) => depsBlockers(item).length === 0)
+  const choice = read(depsChoice)
+  const chosen = free.filter((item) => (choice ? choice.includes(item.key) : depsPreselected(item, now, read(idleDays))))
+  return { rows, free, chosen }
+})
+const depsBytes = (list: readonly Item[]) => list.reduce((sum, item) => sum + (item.deps?.bytes ?? 0), 0)
 /** Each filter with its count and size; kinds that found nothing are left out. */
 const filterOptions = derived(() =>
   FILTERS.flatMap(({ value, label }) => {
@@ -121,6 +141,7 @@ function applyState(state: OrchardState): void {
   set(lastDockerClean, state.lastDockerClean ?? null)
   set(idleDays, state.idleDays ?? 7)
   set(lastSweep, state.lastSweep ?? null)
+  set(lastDepsClean, state.lastDepsClean ?? null)
   // Only once per opening, so the panel never switches tabs under the person's hands.
   if (read(tab) === null) {
     const suggested = totalBytes((state.last?.items ?? []).filter((item) => item.suggested))
@@ -215,6 +236,17 @@ async function sweepNow(chosen: readonly Item[], cache: boolean): Promise<void> 
   if (cache) {
     set(dockerBusy, 'clean')
   }
+}
+
+async function cleanDepsNow(chosen: readonly Item[], scannedAt: number): Promise<void> {
+  set(confirmingDeps, false)
+  const { started } = await plugin.request('orchard.cleanDeps', { keys: fitKeys(chosen.map((item) => item.key)), scannedAt })
+  if (!started) {
+    set(notice, 'Nothing was deleted: Orchard is busy or the list changed. Scan again, then retry.')
+    return
+  }
+  set(depsChoice, null)
+  set(busy, 'clean')
 }
 
 async function cleanSelected(): Promise<void> {
@@ -572,6 +604,138 @@ function LastClean({ report }: { report: CleanReport }) {
   )
 }
 
+/** Frees dependency and build folders while the worktree and its code stay. */
+function DepsSection({ scannedAt }: { scannedAt: number }) {
+  const { rows, free, chosen } = read(deps)
+  const report = read(lastDepsClean)
+  const working = read(busy) !== null
+  if (rows.length === 0 && !report) {
+    return null
+  }
+  const shared = rows.filter((item) => item.deps?.bytes === 0).length
+  const bytes = depsBytes(chosen)
+  return (
+    <Collapsible
+      title={`Dependencies and build output · ${formatBytes(depsBytes(free))}`}
+      description="Deletes node_modules, dist and similar. Your code stays, uncommitted work too."
+    >
+      <Stack gap="sm">
+        <Table
+          label="Worktrees with dependencies"
+          columns={[
+            { key: 'name', label: 'Worktree', minWidth: 'sm' },
+            { key: 'folders', label: 'Folders', align: 'end', hideBelow: 'md' },
+            { key: 'state', label: 'State', hideBelow: 'sm' },
+            { key: 'size', label: 'Frees', align: 'end' }
+          ]}
+          rows={rows.map((item) => {
+            const blockers = depsBlockers(item)
+            return {
+              key: item.key,
+              disabled: blockers.length > 0,
+              cells: {
+                name: item.name,
+                folders: item.deps?.folders.length ?? 0,
+                state: blockers.length > 0 ? blockers.map((blocker) => BLOCKER_LABELS[blocker]).join(', ') : 'ready',
+                size: item.deps?.bytes ? formatBytes(item.deps.bytes) : 'little'
+              }
+            }
+          })}
+          selectionMode="multiple"
+          selected={chosen.map((item) => item.key)}
+          onSelectionChange={({ keys }) => {
+            set(confirmingDeps, false)
+            set(depsChoice, keys)
+          }}
+          emptyText="Nothing to delete."
+          maxHeight="md"
+        />
+        {free.length < rows.length ? (
+          <Text size="xs" muted>
+            {plural(rows.length - free.length, 'worktree')} in use or locked will stay.
+          </Text>
+        ) : null}
+        {shared > 0 ? (
+          <Text size="xs" muted>
+            "little": pnpm, bun and uv share files with their own store, so deleting them frees almost nothing.
+          </Text>
+        ) : null}
+        {read(confirmingDeps) && chosen.length > 0 ? (
+          <Callout tone="danger" title={`Delete these folders in ${plural(chosen.length, 'worktree')}, about ${formatBytes(bytes)}?`}>
+            <Stack gap="sm">
+              <Table
+                label="Folders to delete"
+                columns={[
+                  { key: 'folder', label: 'Folder', minWidth: 'sm' },
+                  { key: 'size', label: 'Frees', align: 'end' }
+                ]}
+                rows={chosen.flatMap((item) =>
+                  (item.deps?.folders ?? []).map((folder, index) => ({
+                    key: `${item.key}/${folder}`,
+                    cells: { folder: `${item.name}/${folder}`, size: item.deps?.sizes[index] ? formatBytes(item.deps.sizes[index] ?? 0) : 'little' }
+                  }))
+                )}
+                maxHeight="sm"
+              />
+              <Text size="sm">They are deleted, not moved to the Trash. Reinstall and rebuild before using these worktrees again.</Text>
+              <Text size="xs" muted>
+                Code, .env and other ignored files stay. Each worktree is checked again first.
+              </Text>
+              <Row gap="xs">
+                <Button tone="danger" icon="delete" disabled={working} onPress={() => void cleanDepsNow(chosen, scannedAt)}>
+                  Delete folders now
+                </Button>
+                <Button variant="ghost" onPress={() => set(confirmingDeps, false)}>
+                  Cancel
+                </Button>
+              </Row>
+            </Stack>
+          </Callout>
+        ) : (
+          <Row>
+            <Button
+              tone="danger"
+              icon="delete"
+              disabled={chosen.length === 0 || working}
+              onPress={() => {
+                set(confirming, false)
+                set(confirmingSweep, false)
+                set(confirmingDeps, true)
+              }}
+            >
+              {chosen.length > 0 ? `Delete folders · ${formatBytes(bytes)}` : 'Delete folders'}
+            </Button>
+          </Row>
+        )}
+        {report ? <DepsResult report={report} /> : null}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+function DepsResult({ report }: { report: DepsReport }) {
+  const freed =
+    report.freedBytes === null
+      ? 'free space could not be measured'
+      : report.freedBytes < 0
+        ? 'free space went down meanwhile: something else is writing'
+        : `${formatBytes(report.freedBytes)} more free space`
+  return (
+    <Collapsible
+      title={`Last time: ${freed}`}
+      description={`${report.cleaned} of ${plural(report.total, 'worktree')}, ${plural(report.folders, 'folder')}, estimated ${formatBytes(report.estimatedBytes)}. ${new Date(report.at).toLocaleString()}`}
+    >
+      <Stack gap="xs">
+        {report.outcomes.map((outcome) => (
+          <Text key={outcome.key} size="xs" tone={outcome.ok ? 'success' : 'warning'}>
+            {outcome.path}: {outcome.message}
+          </Text>
+        ))}
+      </Stack>
+    </Collapsible>
+  )
+}
+
 function WorktreesTab() {
   const result = read(scanResult)
   const task = read(busy)
@@ -646,6 +810,7 @@ function WorktreesTab() {
       {read(confirming) && chosen.length > 0 ? <ConfirmBox chosen={chosen} /> : null}
       {focusedItem ? <Details item={focusedItem} /> : null}
       {report ? <LastClean report={report} /> : null}
+      {result ? <DepsSection scannedAt={result.scannedAt} /> : null}
 
       {result ? (
         <Text size="xs" muted>

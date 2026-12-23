@@ -2,7 +2,7 @@
 // it knows (Orca's projects, extra repositories, and any repository a worktree root points at),
 // plus unregistered folders inside those worktree roots. Worker only.
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import {
   childDirectories,
   containsGit,
@@ -17,8 +17,12 @@ import {
   processWorkingDirectories,
   realPath
 } from './exec'
+import { depsFacts } from './deps'
 import { checkoutFacts, clearBaseRefCache, gitdirOfLink, isAgentScratchPath, linkTarget, listWorktrees } from './git-facts'
 import { classify, DEFAULT_RULES, type Item, type ItemFacts, type Rules, type ScanResult, type StrayReason } from './model'
+import { isSafeTarget } from './scan-paths'
+
+export { isSafeTarget }
 
 /** What Orca told the worker about its workspaces and projects (local host only). */
 export type OrcaView = {
@@ -53,16 +57,6 @@ export type ScanOptions = {
 export function expandHome(path: string): string {
   const trimmed = path.trim()
   return trimmed === '~' ? homedir() : trimmed.startsWith('~/') ? join(homedir(), trimmed.slice(2)) : trimmed
-}
-
-/** Refuses folders Orchard must never treat as a root or delete: /, your home, or shallow paths. */
-export function isSafeTarget(path: string): boolean {
-  const normalized = resolve(path)
-  const home = homedir()
-  if (normalized === home || home.startsWith(`${normalized}${sep}`)) {
-    return false
-  }
-  return normalized.split(sep).filter(Boolean).length >= 3
 }
 
 /**
@@ -307,7 +301,11 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
 
   let measured = 0
   await mapLimit(facts, 6, async (item) => {
-    if (item.sizeBytes === null) {
+    if (item.kind === 'orca' || item.kind === 'external' || item.kind === 'agent') {
+      const { deps, totalBytes } = await depsFacts(item.path)
+      item.deps = deps
+      item.sizeBytes = totalBytes
+    } else if (item.sizeBytes === null) {
       item.sizeBytes = await diskUsage(item.path)
     }
     measured += 1

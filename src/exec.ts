@@ -117,6 +117,28 @@ export async function diskUsage(path: string): Promise<number | null> {
   return Number.isFinite(kb) ? kb * 1024 : null
 }
 
+/**
+ * Disk use of a folder and of some folders below it (absolute paths) in one walk: du prints every
+ * folder it passes. A folder du named differently is missing from `parts`.
+ */
+export async function diskUsageOf(root: string, folders: readonly string[]): Promise<{ total: number | null; parts: Map<string, number> }> {
+  const parts = new Map<string, number>()
+  if (folders.length === 0) {
+    return { total: await diskUsage(root), parts }
+  }
+  const wanted = new Set([root, ...folders])
+  const result = await run('du', ['-k', root], { timeoutMs: 180_000 })
+  for (const line of result.stdout.split('\n')) {
+    const tab = line.indexOf('\t')
+    const path = line.slice(tab + 1)
+    if (tab > 0 && wanted.has(path)) {
+      parts.set(path, Number.parseInt(line, 10) * 1024)
+    }
+  }
+  // The root is printed last, so it is missing when du was cut short.
+  return { total: parts.get(root) ?? (await diskUsage(root)), parts }
+}
+
 /** Runs `task` over `items` with at most `limit` at a time, keeping order. */
 export async function mapLimit<T, R>(items: readonly T[], limit: number, task: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length)

@@ -3,7 +3,7 @@ import { classify, type DockerUsage, type ItemFacts, type ScanResult } from './m
 import * as panel from './panel'
 
 const NOW = Date.now()
-const NO_DOCKER = { docker: null, dockerBusy: null, lastDockerClean: null, idleDays: 7, lastSweep: null }
+const NO_DOCKER = { docker: null, dockerBusy: null, lastDockerClean: null, idleDays: 7, lastSweep: null, lastDepsClean: null }
 const GB = 1024 ** 3
 
 function item(overrides: Partial<ItemFacts>) {
@@ -235,4 +235,44 @@ test('no one-press button when nothing qualifies', async () => {
   const view = await mount(panel, { host: dockerHost({ ...usage, status: 'stopped' }) })
   assert.equal(view.find({ text: /Clean safe items/ }), null)
   await view.unmount()
+})
+
+test('dependencies: kept worktrees are offered, only idle ones start ticked, and it asks first', async () => {
+  const sent: unknown[] = []
+  const deps = (bytes: number) => ({ folders: ['node_modules', 'dist'], sizes: [bytes, 0], bytes, sharedBytes: 0 })
+  const idle = item({ path: '/w/app/idle', name: 'idle', dirtyFiles: 2, lastActiveAt: NOW - 9 * 86_400_000, deps: deps(GB) })
+  const today = item({ path: '/w/app/today', name: 'today', unpushed: 1, deps: deps(2 * GB) })
+  const inUse = item({ path: '/w/app/in-use', name: 'in-use', running: 1, lastActiveAt: NOW - 9 * 86_400_000, deps: deps(4 * GB) })
+  const last = { ...scanResult, items: [idle, today, inUse] }
+  const host = mockHost({
+    requests: {
+      'orchard.state': () => ({ busy: null, last, lastClean: null, disk: null, diskAlertPercent: 80, ...NO_DOCKER }),
+      'orchard.docker': () => ({ started: true }),
+      'orchard.cleanDeps': (input) => {
+        sent.push(input)
+        return { started: true }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  try {
+    assert.equal(view.find({ text: /Clean safe items/ }), null, 'not part of the one-press clean')
+    assert.ok(view.find({ label: 'Dependencies and build output · 3.0 GB' }) ?? view.find({ text: /Dependencies and build output · 3\.0 GB/ }))
+    await view.toggle({ type: 'Collapsible' })
+    const table = view.find({ label: 'Worktrees with dependencies' })
+    assert.ok(table)
+    assert.deepEqual(table.props.selected, ['/w/app/idle'])
+    await assert.rejects(async () => view.selectRows(table, ['/w/app/in-use']), /no enabled row/)
+    await view.press({ text: 'Delete folders · 1.0 GB' })
+    assert.deepEqual(sent, [])
+    assert.deepEqual(view.rowsOf(view.find({ label: 'Folders to delete' })!), ['/w/app/idle/node_modules', '/w/app/idle/dist'])
+    assert.ok(view.find({ text: /Reinstall and rebuild/ }))
+    await view.press({ text: 'Delete folders now' })
+    assert.deepEqual(sent, [{ keys: ['/w/app/idle'], scannedAt: last.scannedAt }])
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+  } finally {
+    // Its timer would keep the test run alive after a failure.
+    await view.unmount()
+  }
 })
